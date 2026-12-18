@@ -90,6 +90,10 @@ type Deps struct {
 	Planner Plan
 	Catalog *catalog.Catalog
 	// Missions (optional): autonomous missions API, mounted only when both are set.
+	// CatalogStore (optional) enables creating/approving custom injects.
+	CatalogStore CatalogStore
+	// Contracts (optional) lets users browse and verify ThreatOps contracts.
+	Contracts     Contracts
 	Missions      MissionStore
 	MissionRunner MissionRunner
 	Config        *config.Config

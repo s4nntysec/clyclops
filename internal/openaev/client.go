@@ -59,6 +59,7 @@ type Client struct {
 	baseErr  error // deferred BaseURL validation error
 	contract ContractResolver
 
+	cc      contractCache
 	mu      sync.Mutex
 	atomics map[string]string // campaign id -> atomic testing id
 }

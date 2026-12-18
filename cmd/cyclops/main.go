@@ -132,6 +132,11 @@ func run(ctx context.Context, cfgPath string) error {
 		log.Printf("cyclops: marked %d orphaned campaign(s) as error", n)
 	}
 
+	if n, err := restoreCustomInjects(ctx, cat, st); err != nil {
+		return fmt.Errorf("load custom injects: %w", err)
+	} else if n > 0 {
+		log.Printf("cyclops: loaded %d custom inject(s)", n)
+	}
 	missions := agent.New(st, orch, cat, missionPlanner, audit, agent.Options{Scope: cfg.Scope})
 	if n, err := missions.RecoverOrphans(ctx); err != nil {
 		log.Printf("cyclops: recover missions: %v", err)
@@ -141,7 +146,7 @@ func run(ctx context.Context, cfgPath string) error {
 	log.Printf("cyclops: mission planner: %s", missionPlanner.Name())
 
 	handlers.Register(srv, handlers.Deps{
-		Missions: st, MissionRunner: missions,
+		Missions: st, MissionRunner: missions, CatalogStore: st, Contracts: oaev,
 		Orch: orch, Gate: gate, Store: st, Audit: audit,
 		Board: scoreboard.New(cat, st, scoreboard.Options{}), Planner: planner.New(cat, st, audit, planner.Options{}),
 		Catalog: cat, Config: cfg, Stream: srv.Broker(),

@@ -19,6 +19,10 @@ type InjectSpec struct {
 	// inject (environment-specific; may be set in a local catalog override).
 	InjectorContractID string         `yaml:"injector_contract_id,omitempty"`
 	Metadata           map[string]any `yaml:"metadata,omitempty"`
+	// Source/CreatedBy/ApprovedBy are runtime attributes, never read from YAML.
+	Source     string `yaml:"-"`
+	CreatedBy  string `yaml:"-"`
+	ApprovedBy string `yaml:"-"`
 }
 
 type file struct {

@@ -676,3 +676,36 @@ func TestMissions(t *testing.T) {
 		t.Fatalf("list = %v, %v", l, err)
 	}
 }
+
+func TestCatalogInjects(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	c := &CatalogInject{ID: "x-one", Spec: map[string]any{"ID": "x-one"}, CreatedBy: "alice"}
+	if err := s.InsertCatalogInject(ctx, c); err != nil || c.Approved {
+		t.Fatalf("insert: %v %+v", err, c)
+	}
+	if err := s.InsertCatalogInject(ctx, &CatalogInject{ID: "x-one", Spec: map[string]any{}, CreatedBy: "alice"}); err == nil {
+		t.Error("duplicate accepted")
+	}
+	if err := s.SetCatalogInjectApproval(ctx, "x-one", true, "alice"); err == nil {
+		t.Error("self approval accepted by the database")
+	}
+	if err := s.SetCatalogInjectApproval(ctx, "x-one", true, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	l, err := s.ListCatalogInjects(ctx)
+	if err != nil || len(l) != 1 || !l[0].Approved || *l[0].ApprovedBy != "bob" || l[0].Spec["ID"] != "x-one" {
+		t.Fatalf("list = %+v %v", l, err)
+	}
+	if err := s.SetCatalogInjectApproval(ctx, "x-one", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCatalogInjectApproval(ctx, "nope", true, "bob"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown = %v", err)
+	}
+	if err := s.DeleteCatalogInject(ctx, "x-one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteCatalogInject(ctx, "x-one"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("delete twice = %v", err)
+	}
+}

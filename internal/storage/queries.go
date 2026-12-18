@@ -830,3 +830,60 @@ func (s *Store) ListRunningMissions(ctx context.Context) ([]Mission, error) {
 	}
 	return out, mapErr("storage.ListRunningMissions", rows.Err())
 }
+
+// ------------------------------------------------------------ catalog injects
+
+// InsertCatalogInject stores a new (unapproved) custom inject. A duplicate id
+// is reported as ErrNotPending-free generic error from the primary key.
+func (s *Store) InsertCatalogInject(ctx context.Context, c *CatalogInject) error {
+	err := s.pool.QueryRow(ctx, `INSERT INTO catalog_injects (id, spec, created_by) VALUES ($1,$2,$3)
+		RETURNING approved, created_at`, c.ID, c.Spec, c.CreatedBy).Scan(&c.Approved, &c.CreatedAt)
+	return mapErr("storage.InsertCatalogInject", err)
+}
+
+// ListCatalogInjects returns every custom inject, oldest first.
+func (s *Store) ListCatalogInjects(ctx context.Context) ([]CatalogInject, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, spec, created_by, approved_by, approved, created_at FROM catalog_injects ORDER BY created_at, id`)
+	if err != nil {
+		return nil, mapErr("storage.ListCatalogInjects", err)
+	}
+	defer rows.Close()
+	out := []CatalogInject{}
+	for rows.Next() {
+		var c CatalogInject
+		if err := rows.Scan(&c.ID, &c.Spec, &c.CreatedBy, &c.ApprovedBy, &c.Approved, &c.CreatedAt); err != nil {
+			return nil, mapErr("storage.ListCatalogInjects", err)
+		}
+		out = append(out, c)
+	}
+	return out, mapErr("storage.ListCatalogInjects", rows.Err())
+}
+
+// SetCatalogInjectApproval approves (by someone other than the creator, enforced
+// by a CHECK) or revokes a custom inject.
+func (s *Store) SetCatalogInjectApproval(ctx context.Context, id string, approved bool, by string) error {
+	var approver *string
+	if approved {
+		approver = &by
+	}
+	tag, err := s.pool.Exec(ctx, `UPDATE catalog_injects SET approved=$2, approved_by=$3 WHERE id=$1`, id, approved, approver)
+	if err != nil {
+		return mapErr("storage.SetCatalogInjectApproval", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("storage.SetCatalogInjectApproval: %w", ErrNotFound)
+	}
+	return nil
+}
+
+// DeleteCatalogInject removes a custom inject.
+func (s *Store) DeleteCatalogInject(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM catalog_injects WHERE id=$1`, id)
+	if err != nil {
+		return mapErr("storage.DeleteCatalogInject", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("storage.DeleteCatalogInject: %w", ErrNotFound)
+	}
+	return nil
+}

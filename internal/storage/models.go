@@ -171,3 +171,13 @@ type MissionStep struct {
 	Outcome    *string
 	CreatedAt  time.Time
 }
+
+// CatalogInject is a user-created inject definition persisted as JSON.
+type CatalogInject struct {
+	ID         string
+	Spec       map[string]any
+	CreatedBy  string
+	ApprovedBy *string
+	Approved   bool
+	CreatedAt  time.Time
+}

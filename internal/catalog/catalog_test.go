@@ -1,9 +1,12 @@
 package catalog
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -121,5 +124,148 @@ func TestShippedCatalogIsValid(t *testing.T) {
 	}
 	if p := c.Validate(); len(p) != 0 {
 		t.Errorf("shipped catalog invalid: %v", p)
+	}
+}
+
+func validCustom() InjectSpec {
+	return InjectSpec{ID: "linux-enum-accounts", TechniqueID: "T1087.001", TechniqueName: "Local Account", Tactic: "discovery",
+		BlastRadius: "low", CostEstimate: "low", DetectionWindowSeconds: 120, ExpectedEventIDs: []string{"execve"},
+		InjectorContractID: "6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95", Approved: true, Source: "file", ApprovedBy: "mallory"}
+}
+
+func newCat(t *testing.T) *Catalog {
+	t.Helper()
+	c, err := Load("../../catalog/injects.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestCustomInjectsAreCreatedUnapprovedAndNeedAnotherApprover(t *testing.T) {
+	c := newCat(t)
+	got, err := c.AddCustom(validCustom(), "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Approved || got.Source != SourceCustom || got.CreatedBy != "alice" || got.ApprovedBy != "" {
+		t.Errorf("forged flags survived: %+v", got)
+	}
+	for _, in := range c.ListApproved() {
+		if in.ID == got.ID {
+			t.Fatal("unapproved custom inject is offered for execution")
+		}
+	}
+	if _, err := c.SetApproval(got.ID, true, "Alice"); !errors.Is(err, ErrInvalid) {
+		t.Errorf("self approval = %v", err)
+	}
+	ap, err := c.SetApproval(got.ID, true, "bob")
+	if err != nil || !ap.Approved || ap.ApprovedBy != "bob" {
+		t.Fatalf("approve: %+v %v", ap, err)
+	}
+	found := false
+	for _, in := range c.ListApproved() {
+		found = found || in.ID == got.ID
+	}
+	if !found {
+		t.Error("approved custom inject not offered")
+	}
+	if ap, _ = c.SetApproval(got.ID, false, "bob"); ap.Approved || ap.ApprovedBy != "" {
+		t.Errorf("revoke: %+v", ap)
+	}
+	if _, err := c.SetApproval("nope", true, "bob"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown = %v", err)
+	}
+	if _, err := c.SetApproval("psh-encodedcmd", false, "bob"); !errors.Is(err, ErrNotCustom) {
+		t.Errorf("file inject changed = %v", err)
+	}
+}
+
+func TestCustomInjectValidation(t *testing.T) {
+	c := newCat(t)
+	for name, mut := range map[string]func(*InjectSpec){
+		"bad id":        func(i *InjectSpec) { i.ID = "Bad ID; rm" },
+		"short id":      func(i *InjectSpec) { i.ID = "a" },
+		"bad technique": func(i *InjectSpec) { i.TechniqueID = "1059" },
+		"no tactic":     func(i *InjectSpec) { i.Tactic = "" },
+		"high blast":    func(i *InjectSpec) { i.BlastRadius = "high" },
+		"bad blast":     func(i *InjectSpec) { i.BlastRadius = "x" },
+		"no events":     func(i *InjectSpec) { i.ExpectedEventIDs = nil },
+		"bad event":     func(i *InjectSpec) { i.ExpectedEventIDs = []string{`4104" OR "1"="1`} },
+		"bad contract":  func(i *InjectSpec) { i.InjectorContractID = "../../etc/passwd" },
+		"no name":       func(i *InjectSpec) { i.TechniqueName = " " },
+		"long desc":     func(i *InjectSpec) { i.Description = strings.Repeat("x", 501) },
+		"window":        func(i *InjectSpec) { i.DetectionWindowSeconds = 0 },
+	} {
+		in := validCustom()
+		mut(&in)
+		if _, err := c.AddCustom(in, "alice"); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s accepted: %v", name, err)
+		}
+	}
+	if _, err := c.AddCustom(validCustom(), " "); !errors.Is(err, ErrInvalid) {
+		t.Error("anonymous creator accepted")
+	}
+	if _, err := c.AddCustom(validCustom(), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AddCustom(validCustom(), "alice"); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("duplicate = %v", err)
+	}
+	dup := validCustom()
+	dup.ID = "psh-encodedcmd"
+	if _, err := c.AddCustom(dup, "alice"); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("clash with file inject = %v", err)
+	}
+}
+
+func TestRestoreRemoveAndConcurrency(t *testing.T) {
+	c := newCat(t)
+	in := validCustom()
+	in.CreatedBy, in.ApprovedBy = "alice", "bob"
+	if err := c.Restore(in); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := c.Get(in.ID); !got.Approved || got.Source != SourceCustom {
+		t.Errorf("restored = %+v", got)
+	}
+	if err := c.Restore(in); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("dup restore = %v", err)
+	}
+	hi := validCustom()
+	hi.ID, hi.BlastRadius = "hi-one", "high"
+	if err := c.Restore(hi); err == nil {
+		t.Error("high blast restored")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			x := validCustom()
+			x.ID = fmt.Sprintf("c-%02d", i)
+			_, _ = c.AddCustom(x, "alice")
+			_ = c.ListApproved()
+			_, _ = c.Get(x.ID)
+		}(i)
+	}
+	wg.Wait()
+	if err := c.RemoveCustom("c-03"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Get("c-03"); err == nil {
+		t.Error("removed inject still present")
+	}
+	if got, err := c.Get("c-04"); err != nil || got.ID != "c-04" {
+		t.Errorf("index corrupted after remove: %+v %v", got, err)
+	}
+	if err := c.RemoveCustom("psh-encodedcmd"); !errors.Is(err, ErrNotCustom) {
+		t.Errorf("file inject removed: %v", err)
+	}
+	if err := c.RemoveCustom("zzz"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown: %v", err)
+	}
+	if p := c.Validate(); len(p) != 0 {
+		t.Errorf("catalog invalid after edits: %v", p)
 	}
 }

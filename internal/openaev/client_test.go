@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -331,5 +332,53 @@ func TestRedirectsNotFollowed(t *testing.T) {
 	c := New(config.OpenAEVConfig{BaseURL: srv.URL, APIKey: "k"}, testScope)
 	if _, err := c.ListInjects(context.Background()); err == nil || hit {
 		t.Errorf("err=%v hit=%v", err, hit)
+	}
+}
+
+func TestContractsListAndExists(t *testing.T) {
+	var gets int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer k" {
+			w.WriteHeader(401)
+			return
+		}
+		switch {
+		case r.URL.Path == pathContracts:
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"injector_contract_id": "c1"}, {"injector_contract_id": "c2"}, {"injector_contract_id": ""}})
+		case r.URL.Path == "/api/injector_contracts/c1":
+			atomic.AddInt32(&gets, 1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"injector_contract_labels": map[string]string{"en": "Enumerate"}, "injector_contract_platforms": []string{"Linux"},
+				"injector_contract_injector_type": "openaev_implant", "injector_contract_payload": map[string]any{"x": 1}})
+		case r.URL.Path == "/api/injector_contracts/c2":
+			_ = json.NewEncoder(w).Encode(map[string]any{"injector_contract_labels": map[string]string{"fr": "Mail"}, "injector_contract_injector_type": "openaev_email", "injector_contract_payload": nil})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	c := New(config.OpenAEVConfig{BaseURL: srv.URL, APIKey: "k"}, testScope)
+	got, err := c.ListContracts(context.Background())
+	if err != nil || len(got) != 2 || got[0].Label != "Enumerate" || !got[0].Executable || got[1].Executable || got[1].Label != "Mail" {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if _, err := c.ListContracts(context.Background()); err != nil || atomic.LoadInt32(&gets) != 1 {
+		t.Errorf("cache not used: gets=%d err=%v", gets, err)
+	}
+	if ok, err := c.ContractExists(context.Background(), "c1"); !ok || err != nil {
+		t.Errorf("exists = %v %v", ok, err)
+	}
+	if ok, err := c.ContractExists(context.Background(), "zzz"); ok || err != nil {
+		t.Errorf("missing = %v %v", ok, err)
+	}
+	bad := New(config.OpenAEVConfig{BaseURL: srv.URL, APIKey: "wrong"}, testScope)
+	if _, err := bad.ListContracts(context.Background()); err == nil {
+		t.Error("auth failure ignored")
+	}
+	if _, err := bad.ContractExists(context.Background(), "c1"); err == nil {
+		t.Error("auth failure ignored")
+	}
+	inv := New(config.OpenAEVConfig{BaseURL: "ftp://x"}, testScope)
+	if _, err := inv.ContractExists(context.Background(), "c1"); err == nil {
+		t.Error("bad url accepted")
 	}
 }

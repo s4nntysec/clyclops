@@ -77,6 +77,9 @@ func (a *api) catalogRouter() http.Handler {
 		}
 		server.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 	})
+	if a.Contracts != nil {
+		r.Get("/contracts", a.listContracts)
+	}
 	r.Get("/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s, err := a.Catalog.Get(chi.URLParam(r, "id"))
 		if err != nil {
@@ -85,6 +88,12 @@ func (a *api) catalogRouter() http.Handler {
 		}
 		server.WriteJSON(w, http.StatusOK, toInject(*s))
 	})
+	if a.CatalogStore != nil {
+		r.With(server.RoleMiddleware(server.RoleOperator, server.RoleAdmin)).Post("/", a.createInject)
+		r.With(server.RoleMiddleware(server.RoleReviewer, server.RoleAdmin)).Post("/{id}/approve", a.approveInject(true))
+		r.With(server.RoleMiddleware(server.RoleReviewer, server.RoleAdmin)).Post("/{id}/revoke", a.approveInject(false))
+		r.With(server.RoleMiddleware(server.RoleAdmin)).Delete("/{id}", a.deleteInject)
+	}
 	return r
 }
 
