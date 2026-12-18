@@ -429,6 +429,36 @@ func TestApprovals(t *testing.T) {
 	}
 }
 
+func TestLatestApprovalAndExpiredPending(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	ent := uuid.New()
+	if _, err := s.LatestApprovalForEntity(ctx, "campaign", ent); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("none = %v, want ErrNotFound", err)
+	}
+	first := &Approval{EntityType: "campaign", EntityID: ent, RequestedBy: "a", ExpiresAt: time.Now().Add(-time.Hour)}
+	_ = s.InsertApproval(ctx, first)
+	time.Sleep(5 * time.Millisecond)
+	second := &Approval{EntityType: "campaign", EntityID: ent, RequestedBy: "a", ExpiresAt: time.Now().Add(time.Hour)}
+	_ = s.InsertApproval(ctx, second)
+	got, err := s.LatestApprovalForEntity(ctx, "campaign", ent)
+	if err != nil || got.ID != second.ID {
+		t.Errorf("latest = %+v, %v; want the newest request", got, err)
+	}
+	if _, err := s.LatestApprovalForEntity(ctx, "sigma_rule", ent); !errors.Is(err, ErrNotFound) {
+		t.Errorf("entity type ignored: %v", err)
+	}
+	exp, err := s.ListExpiredPendingApprovals(ctx)
+	if err != nil || len(exp) != 1 || exp[0].ID != first.ID {
+		t.Fatalf("expired pending = %+v, %v", exp, err)
+	}
+	if err := s.UpdateApprovalStatus(ctx, first.ID, "expired", "system", nil); err != nil {
+		t.Fatal(err)
+	}
+	if exp, _ := s.ListExpiredPendingApprovals(ctx); len(exp) != 0 {
+		t.Errorf("expired item still listed: %+v", exp)
+	}
+}
+
 func TestAuditChainOverPostgres(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
 	l := auditlog.New(s)

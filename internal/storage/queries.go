@@ -479,6 +479,34 @@ func (s *Store) ListPendingApprovals(ctx context.Context) ([]Approval, error) {
 	return out, mapErr("storage.ListPendingApprovals", rows.Err())
 }
 
+// LatestApprovalForEntity returns the most recently requested approval for an
+// entity (any status), or ErrNotFound when none was ever requested.
+func (s *Store) LatestApprovalForEntity(ctx context.Context, entityType string, entityID uuid.UUID) (*Approval, error) {
+	a, err := scanApproval(s.pool.QueryRow(ctx, `SELECT `+approvalCols+` FROM approvals
+		WHERE entity_type=$1 AND entity_id=$2 ORDER BY requested_at DESC, id LIMIT 1`, entityType, entityID))
+	return a, mapErr("storage.LatestApprovalForEntity", err)
+}
+
+// ListExpiredPendingApprovals returns approvals still marked pending whose
+// expires_at has passed, so a janitor can mark them expired.
+func (s *Store) ListExpiredPendingApprovals(ctx context.Context) ([]Approval, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+approvalCols+` FROM approvals
+		WHERE status='pending' AND expires_at <= now() ORDER BY requested_at, id`)
+	if err != nil {
+		return nil, mapErr("storage.ListExpiredPendingApprovals", err)
+	}
+	defer rows.Close()
+	out := []Approval{}
+	for rows.Next() {
+		a, err := scanApproval(rows)
+		if err != nil {
+			return nil, mapErr("storage.ListExpiredPendingApprovals", err)
+		}
+		out = append(out, *a)
+	}
+	return out, mapErr("storage.ListExpiredPendingApprovals", rows.Err())
+}
+
 // UpdateApprovalStatus records a decision. The transition is atomic and only
 // succeeds from 'pending': an approve/reject of an already-decided or expired
 // approval returns ErrNotPending, so a decision can never be overwritten or
