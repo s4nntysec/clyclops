@@ -597,3 +597,29 @@ func TestOpenBadURL(t *testing.T) {
 		t.Error("expected error for malformed url")
 	}
 }
+
+func TestTransitionSigmaRuleStatusIsConditional(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	r := &SigmaRule{TechniqueID: "T1059.001", Title: "x", SigmaYAML: "y"}
+	if err := s.InsertSigmaRule(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	by := "rev"
+	if err := s.TransitionSigmaRuleStatus(ctx, r.ID, []string{"draft", "pending_review"}, "approved", SigmaRuleUpdate{ReviewedBy: &by}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetSigmaRule(ctx, r.ID)
+	if got.Status != "approved" || got.ReviewedBy == nil || *got.ReviewedBy != "rev" {
+		t.Errorf("rule = %+v", got)
+	}
+	// Second transition from the same source state must fail: decisions never overwrite.
+	if err := s.TransitionSigmaRuleStatus(ctx, r.ID, []string{"draft"}, "rejected", SigmaRuleUpdate{}); !errors.Is(err, ErrNotPending) {
+		t.Errorf("err = %v, want ErrNotPending", err)
+	}
+	if err := s.TransitionSigmaRuleStatus(ctx, uuid.New(), []string{"draft"}, "rejected", SigmaRuleUpdate{}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+	if err := s.Ping(ctx); err != nil {
+		t.Errorf("ping: %v", err)
+	}
+}

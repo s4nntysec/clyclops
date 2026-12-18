@@ -61,6 +61,14 @@ func Open(ctx context.Context, url string, poolSize int) (*Store, error) {
 // Close releases the pool.
 func (s *Store) Close() { s.pool.Close() }
 
+// Ping checks database connectivity.
+func (s *Store) Ping(ctx context.Context) error {
+	if err := s.pool.Ping(ctx); err != nil {
+		return fmt.Errorf("storage.Ping: %w", err)
+	}
+	return nil
+}
+
 // Pool exposes the underlying pool for packages that need it.
 func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 

@@ -272,6 +272,30 @@ func (s *Store) UpdateSigmaRuleStatus(ctx context.Context, id uuid.UUID, status 
 	return nil
 }
 
+// TransitionSigmaRuleStatus atomically moves a rule to `to` only if its current
+// status is one of from, applying any non-nil fields of upd. It returns
+// ErrNotFound for an unknown rule and ErrNotPending when the current status is
+// not allowed, so two reviewers can never overwrite each other's decision.
+func (s *Store) TransitionSigmaRuleStatus(ctx context.Context, id uuid.UUID, from []string, to string, upd SigmaRuleUpdate) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE sigma_rules SET status=$2,
+			reviewed_by = COALESCE($3, reviewed_by),
+			promoted_by = COALESCE($4, promoted_by),
+			pr_url      = COALESCE($5, pr_url),
+			updated_at  = now()
+		WHERE id=$1 AND status = ANY($6)`, id, to, upd.ReviewedBy, upd.PromotedBy, upd.PRURL, from)
+	if err != nil {
+		return mapErr("storage.TransitionSigmaRuleStatus", err)
+	}
+	if tag.RowsAffected() == 0 {
+		if _, gerr := s.GetSigmaRule(ctx, id); gerr != nil {
+			return gerr
+		}
+		return fmt.Errorf("storage.TransitionSigmaRuleStatus: %w", ErrNotPending)
+	}
+	return nil
+}
+
 // FindOpenSigmaRule returns the most recent rule for techniqueID that is not
 // rejected (draft, pending_review, approved or promoted), or ErrNotFound. It
 // lets the writer reuse an existing candidate instead of creating duplicates.
