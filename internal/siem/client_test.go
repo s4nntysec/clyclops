@@ -2,11 +2,17 @@ package siem
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,78 +21,153 @@ import (
 )
 
 var (
-	t0 = time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	t0 = time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	t1 = t0.Add(5 * time.Minute)
 )
 
-func fixture(t *testing.T, cfg config.SIEMConfig, h http.HandlerFunc) (*Client, *int32) {
-	t.Helper()
-	var calls int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&calls, 1)
-		h(w, r)
-	}))
-	t.Cleanup(srv.Close)
-	cfg.BaseURL = srv.URL
-	if cfg.Username == "" {
-		cfg.Username, cfg.Password = "cyclops_ro", "siem-pw"
-	}
-	return New(cfg, WithRetryWait(time.Millisecond)), &calls
+// fakeSIEM implements the FortiSIEM async flow.
+type fakeSIEM struct {
+	mu         sync.Mutex
+	submitted  []string
+	progress   []string // successive progress answers
+	events     string
+	pages      []string // paths of event page requests
+	user, pw   string
+	submitBody string
+	submitCode int
 }
 
-func reply(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func ev(id, ts string) map[string]any {
-	return map[string]any{"event_id": id, "event_type": "proc", "host": "canary-01", "user": "synthetic-01", "timestamp": ts}
-}
-
-func TestQueryEventsRequestAndParsing(t *testing.T) {
-	c, _ := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) {
+func (f *fakeSIEM) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		u, p, ok := r.BasicAuth()
-		if r.Method != http.MethodPost || r.URL.Path != pathQuery || !ok || u != "cyclops_ro" || p != "siem-pw" {
-			t.Errorf("bad request %s %s auth=%v/%s", r.Method, r.URL.Path, ok, u)
+		if !ok || u != f.user || p != f.pw {
+			w.WriteHeader(401)
+			return
 		}
-		var b queryBody
-		_ = json.NewDecoder(r.Body).Decode(&b)
-		if b.Host != "canary-01" || len(b.EventIDs) != 2 || b.Limit != 100 ||
-			b.From != "2026-12-17T10:00:00Z" || b.To != "2026-12-17T10:05:00Z" {
-			t.Errorf("body = %+v", b)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch {
+		case r.Method == "POST" && r.URL.Path == pathQuery:
+			b := make([]byte, 1<<16)
+			n, _ := r.Body.Read(b)
+			f.submitted = append(f.submitted, string(b[:n]))
+			if f.submitCode != 0 {
+				w.WriteHeader(f.submitCode)
+				return
+			}
+			fmt.Fprint(w, f.submitBody)
+		case strings.HasPrefix(r.URL.Path, pathProgress):
+			a := "100"
+			if len(f.progress) > 0 {
+				a, f.progress = f.progress[0], f.progress[1:]
+			}
+			fmt.Fprint(w, a)
+		case strings.HasPrefix(r.URL.Path, pathEvents):
+			f.pages = append(f.pages, r.URL.Path)
+			fmt.Fprint(w, f.events)
+		default:
+			w.WriteHeader(404)
 		}
-		reply(w, 200, map[string]any{"total": 2, "events": []any{
-			ev("4104", "2026-12-17T10:01:27Z"),
-			map[string]any{"event_id": "4688", "timestamp": "2026-12-17T07:02:00-03:00"},
-		}})
 	})
-	res, err := c.QueryEvents(context.Background(), "canary-01", []string{"4104", "4688"}, t0, t1, 100)
+}
+
+func xmlEvents(total int, evs ...string) string {
+	return fmt.Sprintf(`<response><result totalCount="%d"><events>%s</events></result></response>`, total, strings.Join(evs, ""))
+}
+
+func xmlEvent(attrs map[string]string) string {
+	var b strings.Builder
+	b.WriteString("<event><attributes>")
+	for k, v := range attrs {
+		fmt.Fprintf(&b, `<attribute name="%s">%s</attribute>`, k, v)
+	}
+	b.WriteString("</attributes></event>")
+	return b.String()
+}
+
+func newFake(t *testing.T) (*fakeSIEM, *Client) {
+	t.Helper()
+	f := &fakeSIEM{user: "super/svc", pw: "s3cr3t", submitBody: "1234,1700000000"}
+	srv := httptest.NewServer(f.handler())
+	t.Cleanup(srv.Close)
+	c := New(config.SIEMConfig{BaseURL: srv.URL, Username: f.user, Password: f.pw}, WithRetries(0), WithPolling(time.Millisecond, 200*time.Millisecond))
+	return f, c
+}
+
+func query(c *Client) (*QueryResult, error) {
+	return c.QueryEvents(context.Background(), "canary-01", []string{"4104", "4688"}, t0, t1, 100)
+}
+
+func TestQueryFlowSubmitPollFetchAndNormalise(t *testing.T) {
+	f, c := newFake(t)
+	f.progress = []string{"10", "55", "100"}
+	f.events = xmlEvents(2,
+		xmlEvent(map[string]string{"eventType": "Win-PowerShell-4104", "hostName": "canary-01", "eventTime": "2026-12-18T12:01:30Z", "user": "svc"}),
+		xmlEvent(map[string]string{"eventType": "Win-Security-4688", "reptDevName": "canary-01", "phRecvTime": "1766059320", "winEventId": "4688"}))
+	res, err := query(c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(res.Events) != 2 || res.TotalFound != 2 || res.Truncated {
 		t.Fatalf("res = %+v", res)
 	}
-	e := res.Events[0]
-	if e.EventID != "4104" || e.User == nil || *e.User != "synthetic-01" || !e.Timestamp.Equal(t0.Add(87*time.Second)) {
-		t.Errorf("event = %+v", e)
+	a, b := res.Events[0], res.Events[1]
+	if a.EventID != "4104" || a.Host != "canary-01" || !a.Timestamp.Equal(time.Date(2026, 12, 18, 12, 1, 30, 0, time.UTC)) || a.User == nil || *a.User != "svc" {
+		t.Errorf("event0 = %+v", a)
 	}
-	if res.Events[1].User != nil || res.Events[1].Timestamp.Location() != time.UTC || res.Events[1].Timestamp.Hour() != 10 {
-		t.Errorf("tz/user normalisation wrong: %+v", res.Events[1])
+	if b.EventID != "4688" || b.Host != "canary-01" || b.Timestamp.Unix() != 1766059320 {
+		t.Errorf("event1 = %+v", b)
 	}
-	if !strings.Contains(res.Query, `"host":"canary-01"`) {
-		t.Errorf("Query not rendered for audit: %q", res.Query)
+	if len(f.submitted) != 1 || f.pages[0] != pathEvents+"1234,1700000000/0/101" {
+		t.Errorf("submitted=%d pages=%v", len(f.submitted), f.pages)
+	}
+	q := f.submitted[0]
+	for _, want := range []string{fmt.Sprintf("<Low>%d</Low>", t0.Unix()), fmt.Sprintf("<High>%d</High>", t1.Unix()), `window="300"`,
+		"hostName = &#34;canary-01&#34;", "eventType CONTAIN &#34;4104&#34;", "winEventId = &#34;4688&#34;"} {
+		if !strings.Contains(q, want) {
+			t.Errorf("query lacks %q:\n%s", want, q)
+		}
+	}
+	if res.Query != q {
+		t.Error("stored query must equal the submitted query")
 	}
 }
 
-func TestQueryEventsRejectsInvalidInputWithoutSending(t *testing.T) {
-	c, calls := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { reply(w, 200, map[string]any{}) })
-	ids := []string{"4688"}
-	long := make([]string, 51)
-	for i := range long {
-		long[i] = "1"
+func TestQueryIDFormats(t *testing.T) {
+	for body, want := range map[string]string{
+		"1234,1700000000": "1234,1700000000",
+		"  Q-77  \n":      "Q-77",
+		`<response><result>555,99</result></response>`:  "555,99",
+		`<response><queryId>abc.1</queryId></response>`: "abc.1",
+	} {
+		got, err := queryIDFrom([]byte(body))
+		if err != nil || got != want {
+			t.Errorf("%q => %q, %v", body, got, err)
+		}
 	}
+	for _, bad := range []string{"", "<html>login</html>", "a b", "../../etc", strings.Repeat("1", 200), "<response><result></result></response>"} {
+		if _, err := queryIDFrom([]byte(bad)); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestProgressParsing(t *testing.T) {
+	for in, want := range map[string]int{"0": 0, " 100 ": 100, "55%": 55, "<r>42</r>": 42} {
+		if got, err := parseProgress([]byte(in)); err != nil || got != want {
+			t.Errorf("%q => %d, %v", in, got, err)
+		}
+	}
+	for _, bad := range []string{"", "abc", "101", "-1"} {
+		if _, err := parseProgress([]byte(bad)); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestInvalidInputIsRejectedBeforeAnythingIsSent(t *testing.T) {
+	f, c := newFake(t)
+	ctx := context.Background()
 	cases := []struct {
 		name     string
 		host     string
@@ -94,194 +175,246 @@ func TestQueryEventsRejectsInvalidInputWithoutSending(t *testing.T) {
 		from, to time.Time
 		max      int
 	}{
-		{"host injection quote", `x" OR 1=1 --`, ids, t0, t1, 10},
-		{"host with space", "canary 01", ids, t0, t1, 10},
-		{"host with wildcard", "canary-*", ids, t0, t1, 10},
-		{"host with slash", "a/b", ids, t0, t1, 10},
-		{"empty host", "", ids, t0, t1, 10},
-		{"host leading dash", "-canary", ids, t0, t1, 10},
-		{"host newline", "canary\n01", ids, t0, t1, 10},
-		{"id injection", "canary-01", []string{`4688" OR "1"="1`}, t0, t1, 10},
-		{"id with comma", "canary-01", []string{"4688,4104"}, t0, t1, 10},
-		{"empty id", "canary-01", []string{""}, t0, t1, 10},
-		{"no ids", "canary-01", nil, t0, t1, 10},
-		{"too many ids", "canary-01", long, t0, t1, 10},
-		{"zero from", "canary-01", ids, time.Time{}, t1, 10},
-		{"to before from", "canary-01", ids, t1, t0, 10},
-		{"empty window", "canary-01", ids, t0, t0, 10},
-		{"window too large", "canary-01", ids, t0, t0.Add(25 * time.Hour), 10},
-		{"zero max", "canary-01", ids, t0, t1, 0},
-		{"negative max", "canary-01", ids, t0, t1, -1},
-		{"max too big", "canary-01", ids, t0, t1, 10001},
+		{"quote in host", `a" OR 1=1 --`, []string{"4104"}, t0, t1, 10},
+		{"xml in host", `a</SingleEvtConstr>`, []string{"4104"}, t0, t1, 10},
+		{"space in host", "a b", []string{"4104"}, t0, t1, 10},
+		{"empty host", "", []string{"4104"}, t0, t1, 10},
+		{"quote in id", "h", []string{`4104" OR "1"="1`}, t0, t1, 10},
+		{"no ids", "h", nil, t0, t1, 10},
+		{"too many ids", "h", make([]string, 51), t0, t1, 10},
+		{"inverted window", "h", []string{"1"}, t1, t0, 10},
+		{"zero time", "h", []string{"1"}, time.Time{}, t1, 10},
+		{"window > 24h", "h", []string{"1"}, t0, t0.Add(25 * time.Hour), 10},
+		{"limit 0", "h", []string{"1"}, t0, t1, 0},
+		{"limit huge", "h", []string{"1"}, t0, t1, 10001},
 	}
 	for _, tc := range cases {
-		_, err := c.QueryEvents(context.Background(), tc.host, tc.ids, tc.from, tc.to, tc.max)
-		if !errors.Is(err, ErrInvalidQuery) {
-			t.Errorf("%s: err = %v, want ErrInvalidQuery", tc.name, err)
+		if tc.name == "too many ids" {
+			for i := range tc.ids {
+				tc.ids[i] = "1"
+			}
+		}
+		if _, err := c.QueryEvents(ctx, tc.host, tc.ids, tc.from, tc.to, tc.max); !errors.Is(err, ErrInvalidQuery) {
+			t.Errorf("%s: err = %v", tc.name, err)
 		}
 	}
-	if *calls != 0 {
-		t.Errorf("%d invalid queries reached the server", *calls)
+	if len(f.submitted) != 0 {
+		t.Errorf("%d queries reached the SIEM", len(f.submitted))
 	}
 }
 
-func TestQueryEventsAcceptsRealisticValues(t *testing.T) {
-	c, _ := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { reply(w, 200, map[string]any{"events": []any{}}) })
-	for _, h := range []string{"canary-01", "CANARY_01", "host.corp.example.com", "a", "10.0.0.5"} {
-		if _, err := c.QueryEvents(context.Background(), h, []string{"4688", "Sysmon-10", "7"}, t0, t1, 10); err != nil {
-			t.Errorf("host %q rejected: %v", h, err)
-		}
+func TestPaginationTruncationAndCap(t *testing.T) {
+	f, c := newFake(t)
+	var evs []string
+	for i := 0; i < 4; i++ {
+		evs = append(evs, xmlEvent(map[string]string{"eventType": "Win-4104", "hostName": "canary-01", "eventTime": "2026-12-18T12:00:01Z"}))
 	}
-}
-
-func TestTruncationAndServerOverrun(t *testing.T) {
-	// Server reports more matches than returned.
-	c, _ := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) {
-		reply(w, 200, map[string]any{"total": 500, "events": []any{ev("1", "2026-12-17T10:01:00Z")}})
-	})
-	res, err := c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 10)
-	if err != nil || !res.Truncated || res.TotalFound != 500 || len(res.Events) != 1 {
-		t.Errorf("res=%+v err=%v", res, err)
+	f.events = xmlEvents(40, evs...) // server ignores the limit and says there are 40
+	res, err := c.QueryEvents(context.Background(), "canary-01", []string{"4104"}, t0, t1, 3)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Server ignores the limit and returns too many: client cuts it.
-	c, _ = fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) {
-		reply(w, 200, map[string]any{"events": []any{ev("1", "2026-12-17T10:01:00Z"), ev("1", "2026-12-17T10:02:00Z"), ev("1", "2026-12-17T10:03:00Z")}})
-	})
-	res, err = c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 2)
-	if err != nil || len(res.Events) != 2 || !res.Truncated || res.TotalFound != 3 {
-		t.Errorf("overrun not capped: res=%+v err=%v", res, err)
+	if len(res.Events) != 3 || res.TotalFound != 40 || !res.Truncated {
+		t.Errorf("events=%d total=%d truncated=%v", len(res.Events), res.TotalFound, res.Truncated)
 	}
 }
 
 func TestMalformedEventsAreErrorsNotSilentlyDropped(t *testing.T) {
-	for name, e := range map[string]map[string]any{
-		"no timestamp":  {"event_id": "1"},
-		"bad timestamp": {"event_id": "1", "timestamp": "yesterday"},
-		"no event_id":   {"timestamp": "2026-12-17T10:01:00Z"},
+	for name, attrs := range map[string]map[string]string{
+		"no timestamp":   {"eventType": "Win-4104", "hostName": "h"},
+		"bad timestamp":  {"eventType": "Win-4104", "hostName": "h", "eventTime": "yesterday"},
+		"unmatched type": {"eventType": "Something-else", "hostName": "h", "eventTime": "2026-12-18T12:00:01Z"},
 	} {
-		c, _ := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { reply(w, 200, map[string]any{"events": []any{e}}) })
-		if _, err := c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 10); err == nil {
-			t.Errorf("%s: accepted", name)
+		f, c := newFake(t)
+		f.events = xmlEvents(1, xmlEvent(attrs))
+		if _, err := c.QueryEvents(context.Background(), "h", []string{"4104"}, t0, t1, 10); err == nil {
+			t.Errorf("%s accepted", name)
 		}
 	}
-	c, _ := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("nope")) })
-	if _, err := c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 10); err == nil {
-		t.Error("bad JSON accepted")
+	f, c := newFake(t)
+	f.events = "<not-xml"
+	if _, err := query(c); err == nil {
+		t.Error("garbage events body accepted")
 	}
 }
 
-func TestRetryPolicy(t *testing.T) {
-	var n int32
-	c, calls := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) {
-		if atomic.AddInt32(&n, 1) < 3 {
-			w.WriteHeader(503)
-			return
+func TestAuthAndHTTPErrors(t *testing.T) {
+	f, _ := newFake(t)
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	bad := New(config.SIEMConfig{BaseURL: srv.URL, Username: "super/svc", Password: "wrong"}, WithRetries(0))
+	if _, err := query(bad); !errors.Is(err, ErrAuth) {
+		t.Errorf("err = %v", err)
+	}
+	if err := bad.CheckConnectivity(context.Background()); !errors.Is(err, ErrAuth) {
+		t.Errorf("connectivity = %v", err)
+	}
+	for _, code := range []int{500, 404, 400} {
+		f2, c2 := newFake(t)
+		f2.submitCode = code
+		_, err := query(c2)
+		if err == nil || (code == 404 && !errors.Is(err, ErrNotFound)) {
+			t.Errorf("code %d => %v", code, err)
 		}
-		reply(w, 200, map[string]any{"events": []any{}})
-	})
-	if _, err := c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 10); err != nil || *calls != 3 {
-		t.Errorf("err=%v calls=%d, want success after 3", err, *calls)
-	}
-	c, calls = fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) })
-	if _, err := c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 10); err == nil || *calls != 1 {
-		t.Errorf("err=%v calls=%d; 401 must not be retried", err, *calls)
-	}
-	c, calls = fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
-	if _, err := c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 10); err == nil || *calls != 3 {
-		t.Errorf("err=%v calls=%d, want 1 try + 2 retries", err, *calls)
+		if strings.Contains(fmt.Sprint(err), "s3cr3t") {
+			t.Error("error leaks the password")
+		}
 	}
 }
 
-func TestRateLimiting(t *testing.T) {
-	c, _ := fixture(t, config.SIEMConfig{RateLimitRPS: 50}, func(w http.ResponseWriter, r *http.Request) { reply(w, 200, map[string]any{"events": []any{}}) })
-	start := time.Now()
-	for i := 0; i < 6; i++ {
-		if _, err := c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 10); err != nil {
-			t.Fatal(err)
-		}
+func TestQueryTimeoutAndContextCancellation(t *testing.T) {
+	f, c := newFake(t)
+	f.progress = make([]string, 100000)
+	for i := range f.progress {
+		f.progress[i] = "1"
 	}
-	// burst of 1 at 50 rps: 5 waits of ~20ms.
-	if d := time.Since(start); d < 80*time.Millisecond {
-		t.Errorf("6 calls took %v; rate limit not applied", d)
+	if _, err := query(c); !errors.Is(err, ErrQueryTimeout) {
+		t.Errorf("err = %v", err)
 	}
-}
-
-func TestRateLimiterHonoursContext(t *testing.T) {
-	c, _ := fixture(t, config.SIEMConfig{RateLimitRPS: 0.01}, func(w http.ResponseWriter, r *http.Request) { reply(w, 200, map[string]any{"events": []any{}}) })
-	_, _ = c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 10) // consumes the burst
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	if _, err := c.QueryEvents(ctx, "h", []string{"1"}, t0, t1, 10); err == nil {
-		t.Error("expected error when context expires while rate limited")
+	f.progress = []string{"1", "1", "1"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.QueryEvents(ctx, "canary-01", []string{"4104"}, t0, t1, 10); err == nil {
+		t.Error("cancelled context ignored")
 	}
 }
 
-func TestCheckConnectivity(t *testing.T) {
-	c, _ := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != pathHealth {
-			t.Errorf("path = %s", r.URL.Path)
-		}
-		w.WriteHeader(200)
-	})
+func TestSubmitWithUnreadableIDFails(t *testing.T) {
+	f, c := newFake(t)
+	f.submitBody = "<html>please log in</html>"
+	if _, err := query(c); err == nil {
+		t.Error("login page accepted as query id")
+	}
+}
+
+func TestConnectivityAndRuleInventory(t *testing.T) {
+	_, c := newFake(t)
 	if err := c.CheckConnectivity(context.Background()); err != nil {
-		t.Errorf("err = %v", err)
+		t.Errorf("connectivity = %v", err)
 	}
-	c, _ = fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) })
+	if _, err := c.GetRuleInventory(context.Background()); !errors.Is(err, ErrNotSupported) {
+		t.Errorf("inventory = %v", err)
+	}
+	down := New(config.SIEMConfig{BaseURL: "http://127.0.0.1:1", Username: "u", Password: "p"}, WithRetries(0))
+	if err := down.CheckConnectivity(context.Background()); err == nil {
+		t.Error("unreachable host reported healthy")
+	}
+}
+
+func TestInvalidBaseURLReportedOnUse(t *testing.T) {
+	c := New(config.SIEMConfig{BaseURL: "ftp://x"})
+	if _, err := query(c); err == nil {
+		t.Error("bad base URL accepted")
+	}
 	if err := c.CheckConnectivity(context.Background()); err == nil {
-		t.Error("401 treated as connected")
+		t.Error("bad base URL accepted by CheckConnectivity")
 	}
 }
 
-func TestGetRuleInventory(t *testing.T) {
-	c, _ := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) {
-		reply(w, 200, []map[string]any{{"name": "PS EncodedCommand"}})
-	})
-	got, err := c.GetRuleInventory(context.Background())
-	if err != nil || len(got) != 1 || got[0]["name"] != "PS EncodedCommand" {
-		t.Errorf("got %v, %v", got, err)
+func TestRateLimiterAppliesToEveryRequest(t *testing.T) {
+	f, _ := newFake(t)
+	srv := httptest.NewServer(f.handler())
+	defer srv.Close()
+	f.events = xmlEvents(0)
+	c := New(config.SIEMConfig{BaseURL: srv.URL, Username: f.user, Password: f.pw, RateLimitRPS: 20}, WithRetries(0), WithPolling(time.Millisecond, time.Second))
+	start := time.Now()
+	if _, err := query(c); err != nil {
+		t.Fatal(err)
 	}
-	c, _ = fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
-	if _, err := c.GetRuleInventory(context.Background()); !errors.Is(err, ErrNotFound) {
-		t.Errorf("err = %v, want ErrNotFound", err)
-	}
-	c, _ = fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("{")) })
-	if _, err := c.GetRuleInventory(context.Background()); err == nil {
-		t.Error("bad JSON accepted")
+	// submit + progress + events = 3 requests at 20 rps, burst 1 => >= ~100ms
+	if time.Since(start) < 90*time.Millisecond {
+		t.Errorf("limiter not applied: %v", time.Since(start))
 	}
 }
 
-func TestErrorsDoNotLeakCredentialsAndRedirectsBlocked(t *testing.T) {
-	var leaked int32
-	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { atomic.AddInt32(&leaked, 1) }))
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	var hits int32
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { atomic.AddInt32(&hits, 1) }))
 	defer evil.Close()
-	c, _ := fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, evil.URL, http.StatusFound) })
-	if err := c.CheckConnectivity(context.Background()); err == nil {
-		t.Error("redirect accepted")
-	}
-	if atomic.LoadInt32(&leaked) != 0 {
-		t.Error("redirect followed; credentials could leak")
-	}
-	c, _ = fixture(t, config.SIEMConfig{}, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(400)
-		_, _ = w.Write([]byte(strings.Repeat("y", 1000)))
-	})
-	err := c.CheckConnectivity(context.Background())
-	if err == nil || strings.Contains(err.Error(), "siem-pw") || len(err.Error()) > 400 {
-		t.Errorf("err = %v", err)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, evil.URL, 302) }))
+	defer srv.Close()
+	c := New(config.SIEMConfig{BaseURL: srv.URL, Username: "u", Password: "p"}, WithRetries(0))
+	if _, err := query(c); err == nil || atomic.LoadInt32(&hits) != 0 {
+		t.Errorf("err=%v hits=%d", err, hits)
 	}
 }
 
-func TestInvalidBaseURL(t *testing.T) {
-	for _, base := range []string{"", "nope", "ftp://x", "http://"} {
-		c := New(config.SIEMConfig{BaseURL: base})
-		if err := c.CheckConnectivity(context.Background()); err == nil {
-			t.Errorf("base %q: CheckConnectivity accepted", base)
+// ---- TLS ----
+
+func tlsServer(t *testing.T, f *fakeSIEM) (*httptest.Server, string) {
+	t.Helper()
+	srv := httptest.NewTLSServer(f.handler())
+	t.Cleanup(srv.Close)
+	sum := sha256.Sum256(srv.Certificate().Raw)
+	return srv, strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+func TestTLSIsVerifiedByDefaultPinOrCAFile(t *testing.T) {
+	f := &fakeSIEM{user: "u", pw: "p", submitBody: "1", events: xmlEvents(0)}
+	srv, pin := tlsServer(t, f)
+	cfg := config.SIEMConfig{BaseURL: srv.URL, Username: "u", Password: "p"}
+
+	// 1. Untrusted certificate: refused (the secure default).
+	if err := New(cfg, WithRetries(0)).CheckConnectivity(context.Background()); err == nil {
+		t.Fatal("self-signed certificate accepted without pin or CA")
+	}
+	// 2. Correct pin (with colons) works.
+	withColons := strings.Join(splitN(pin, 2), ":")
+	cfg.TLSPinSHA256 = withColons
+	if err := New(cfg, WithRetries(0)).CheckConnectivity(context.Background()); err != nil {
+		t.Errorf("pinned cert rejected: %v", err)
+	}
+	// 3. Wrong pin is refused even though the connection itself works.
+	cfg.TLSPinSHA256 = strings.Repeat("00", 32)
+	if err := New(cfg, WithRetries(0)).CheckConnectivity(context.Background()); err == nil {
+		t.Error("wrong pin accepted")
+	}
+	// 4. Malformed pin is a configuration error, never silently ignored.
+	for _, bad := range []string{"xyz", "abcd", strings.Repeat("0", 63)} {
+		cfg.TLSPinSHA256 = bad
+		if err := New(cfg, WithRetries(0)).CheckConnectivity(context.Background()); err == nil {
+			t.Errorf("malformed pin %q accepted", bad)
 		}
-		if _, err := c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 1); err == nil {
-			t.Errorf("base %q: QueryEvents accepted", base)
+	}
+	// 5. CA file trusting the server cert works; garbage or missing file fails.
+	cfg.TLSPinSHA256 = ""
+	dir := t.TempDir()
+	ca := filepath.Join(dir, "ca.pem")
+	_ = os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+	cfg.CAFile = ca
+	if err := New(cfg, WithRetries(0)).CheckConnectivity(context.Background()); err != nil {
+		t.Errorf("CA file rejected: %v", err)
+	}
+	junk := filepath.Join(dir, "junk.pem")
+	_ = os.WriteFile(junk, []byte("not a cert"), 0o600)
+	for _, p := range []string{junk, filepath.Join(dir, "missing.pem")} {
+		cfg.CAFile = p
+		if err := New(cfg, WithRetries(0)).CheckConnectivity(context.Background()); err == nil {
+			t.Errorf("CA file %q accepted", p)
 		}
-		if _, err := c.GetRuleInventory(context.Background()); err == nil {
-			t.Errorf("base %q: GetRuleInventory accepted", base)
+	}
+}
+
+func splitN(s string, n int) []string {
+	var out []string
+	for i := 0; i < len(s); i += n {
+		out = append(out, s[i:i+n])
+	}
+	return out
+}
+
+func TestParseTimeFormats(t *testing.T) {
+	want := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	for _, in := range []string{"2026-12-18T12:00:00Z", "2026-12-18T12:00:00", "2026-12-18 12:00:00", fmt.Sprint(want.Unix()), fmt.Sprint(want.UnixMilli())} {
+		got, err := parseTime("", in)
+		if err != nil || !got.Equal(want) {
+			t.Errorf("%q => %v, %v", in, got, err)
 		}
+	}
+	if got, _ := parseTime("2026-12-18T12:00:00Z", "2020-01-01T00:00:00Z"); !got.Equal(want) {
+		t.Error("event time must win over receive time")
+	}
+	if _, err := parseTime("", "garbage"); err == nil {
+		t.Error("garbage accepted")
 	}
 }

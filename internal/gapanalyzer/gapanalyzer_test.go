@@ -3,6 +3,7 @@ package gapanalyzer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -384,5 +385,17 @@ func TestAnalyzeValidation(t *testing.T) {
 	}
 	if r.s.calls != 0 {
 		t.Error("inventory fetched for invalid input")
+	}
+}
+
+func TestAnalyzeNotSupportedInventoryKeepsTelemetryGap(t *testing.T) {
+	r := newRig(nil)
+	r.s.err = fmt.Errorf("wrapped: %w", siem.ErrNotSupported)
+	res, err := r.a.Analyze(context.Background(), Input{Verdict: verdict("miss", nil, []string{"4104"}), Inject: inject()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Gaps) != 1 || res.Gaps[0].GapType != GapTelemetry {
+		t.Errorf("gaps = %+v", res.Gaps)
 	}
 }

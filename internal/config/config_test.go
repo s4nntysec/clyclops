@@ -134,3 +134,23 @@ func TestMustLoadPanicsOnError(t *testing.T) {
 	}()
 	_ = MustLoad("") // nothing set → invalid → panic
 }
+
+func TestSIEMTLSPinAndCAFile(t *testing.T) {
+	setValidEnv(t)
+	pin := strings.Repeat("ab", 32)
+	t.Setenv("CYCLOPS_FORTISIEM_TLS_PIN_SHA256", pin)
+	t.Setenv("CYCLOPS_FORTISIEM_CA_FILE", "/etc/ca.pem")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SIEM.TLSPinSHA256 != pin || cfg.SIEM.CAFile != "/etc/ca.pem" {
+		t.Errorf("siem = %+v", cfg.SIEM)
+	}
+	for _, bad := range []string{"zz", strings.Repeat("a", 63), strings.Repeat("g", 64)} {
+		t.Setenv("CYCLOPS_FORTISIEM_TLS_PIN_SHA256", bad)
+		if _, err := Load(""); err == nil {
+			t.Errorf("pin %q accepted", bad)
+		}
+	}
+}

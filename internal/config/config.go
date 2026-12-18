@@ -14,6 +14,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -92,6 +94,13 @@ type SIEMConfig struct {
 	Password       string // secret — never logged
 	TimeoutSeconds int
 	RateLimitRPS   float64
+	// TLSPinSHA256 pins the server's leaf certificate (hex SHA-256, colons
+	// optional). Use it when the server does not send its intermediate CA and the
+	// root is not in the system store. The handshake still has to present that
+	// exact certificate; verification is replaced by the pin, never skipped.
+	TLSPinSHA256 string
+	// CAFile adds extra trusted CA certificates (PEM) to the system pool.
+	CAFile string
 }
 
 // ScopeConfig constrains every action to the pre-approved canary fleet. An
@@ -145,6 +154,8 @@ func Load(configPath string) (*Config, error) {
 		"siem.password":                 "CYCLOPS_FORTISIEM_PASSWORD",
 		"siem.timeout_seconds":          "CYCLOPS_FORTISIEM_TIMEOUT_SECONDS",
 		"siem.rate_limit_rps":           "CYCLOPS_FORTISIEM_RATE_LIMIT_RPS",
+		"siem.tls_pin_sha256":           "CYCLOPS_FORTISIEM_TLS_PIN_SHA256",
+		"siem.ca_file":                  "CYCLOPS_FORTISIEM_CA_FILE",
 		"scope.canary_hosts":            "CYCLOPS_CANARY_HOSTS",
 		"scope.canary_users":            "CYCLOPS_CANARY_USERS",
 		"scope.max_events_per_campaign": "CYCLOPS_MAX_EVENTS_PER_CAMPAIGN",
@@ -175,6 +186,8 @@ func Load(configPath string) (*Config, error) {
 			Password:       v.GetString("siem.password"),
 			TimeoutSeconds: v.GetInt("siem.timeout_seconds"),
 			RateLimitRPS:   v.GetFloat64("siem.rate_limit_rps"),
+			TLSPinSHA256:   strings.TrimSpace(v.GetString("siem.tls_pin_sha256")),
+			CAFile:         strings.TrimSpace(v.GetString("siem.ca_file")),
 		},
 		Scope: ScopeConfig{
 			CanaryHosts:          csvSlice(v, "scope.canary_hosts"),
@@ -224,6 +237,11 @@ func (c *Config) validate() error {
 	required(c.SIEM.BaseURL, "siem.base_url (CYCLOPS_FORTISIEM_BASE_URL)")
 	required(c.Server.JWTSecret, "server.jwt_secret (CYCLOPS_SERVER_JWT_SECRET)")
 
+	if pin := strings.ReplaceAll(c.SIEM.TLSPinSHA256, ":", ""); pin != "" {
+		if b, err := hex.DecodeString(pin); err != nil || len(b) != sha256.Size {
+			errs = append(errs, errors.New("config: siem.tls_pin_sha256 must be a SHA-256 fingerprint (64 hex characters, colons optional)"))
+		}
+	}
 	if len(c.Scope.CanaryHosts) == 0 {
 		errs = append(errs, errors.New("config: scope.canary_hosts (CYCLOPS_CANARY_HOSTS) must list at least one authorized host"))
 	}

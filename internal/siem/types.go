@@ -13,6 +13,12 @@ var (
 	ErrInvalidQuery = errors.New("siem: invalid query")
 	// ErrNotFound means the SIEM returned HTTP 404.
 	ErrNotFound = errors.New("siem: not found")
+	// ErrAuth means the SIEM rejected the credentials (HTTP 401/403).
+	ErrAuth = errors.New("siem: authentication failed")
+	// ErrQueryTimeout means the SIEM did not finish the query in time.
+	ErrQueryTimeout = errors.New("siem: query did not finish in time")
+	// ErrNotSupported means the operation is not available on this SIEM.
+	ErrNotSupported = errors.New("siem: not supported")
 )
 
 // Event is a single normalized SIEM event.

@@ -27,6 +27,7 @@ package gapanalyzer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -118,9 +119,11 @@ func (a *Analyzer) Analyze(ctx context.Context, in Input) (*Result, error) {
 	}
 
 	raw, err := a.siem.GetRuleInventory(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, siem.ErrNotSupported) {
 		return nil, fmt.Errorf("%s: rule inventory: %w", op, err)
 	}
+	// An SIEM without an inventory API behaves like an empty inventory: telemetry
+	// gaps are still assessed, rule-based claims are not made.
 	rules := parseRules(raw)
 	if len(rules) == 0 {
 		res.Notes = append(res.Notes, "rule inventory empty or unreadable: rule-based gaps not assessed")
