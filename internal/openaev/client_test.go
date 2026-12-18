@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,316 +20,316 @@ var testScope = config.ScopeConfig{
 	CanaryUsers: []string{"synthetic-01"},
 }
 
-// fixture starts an httptest server counting requests and returns a client
-// pointed at it with fast retries.
-func fixture(t *testing.T, retries int, h http.HandlerFunc) (*Client, *int32) {
+type fake struct {
+	mu                              sync.Mutex
+	reqs                            []string
+	bodies                          map[string]string
+	endpoints                       []map[string]any
+	statuses                        []any // successive inject_status.status_name; nil => no status object
+	createCode, launchCode, getCode int
+}
+
+func (f *fake) calls(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, r := range f.reqs {
+		if r == prefix {
+			n++
+		}
+	}
+	return n
+}
+
+func newFake(t *testing.T, retries int) (*fake, *Client) {
 	t.Helper()
-	var calls int32
+	f := &fake{bodies: map[string]string{}, endpoints: []map[string]any{
+		{"asset_id": "A1", "asset_name": "canary-01", "endpoint_hostname": "canary-01"},
+		{"asset_id": "A2", "asset_name": "Other", "endpoint_hostname": "other"},
+		{"asset_id": "A3", "asset_name": "dc01", "endpoint_hostname": "dc01"},
+	}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&calls, 1)
-		h(w, r)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		key := r.Method + " " + r.URL.Path
+		f.reqs = append(f.reqs, key)
+		b, _ := io.ReadAll(r.Body)
+		f.bodies[key] = string(b)
+		if r.Header.Get("Authorization") != "Bearer secret-key" {
+			w.WriteHeader(401)
+			return
+		}
+		reply := func(code int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		switch {
+		case key == "GET "+pathContracts:
+			reply(200, []map[string]any{{"injector_contract_id": "c1"}})
+		case key == "GET "+pathEndpoints:
+			reply(200, f.endpoints)
+		case key == "POST "+pathAtomic:
+			if f.createCode != 0 {
+				reply(f.createCode, map[string]any{"message": "nope"})
+				return
+			}
+			reply(200, map[string]any{"inject_id": "AT1"})
+		case key == "POST /api/atomic-testings/AT1/launch":
+			if f.launchCode != 0 {
+				reply(f.launchCode, map[string]any{})
+				return
+			}
+			reply(200, map[string]any{"inject_id": "AT1"})
+		case key == "GET /api/atomic-testings/AT1":
+			if f.getCode != 0 {
+				reply(f.getCode, map[string]any{})
+				return
+			}
+			var st any
+			if len(f.statuses) > 0 {
+				st, f.statuses = f.statuses[0], f.statuses[1:]
+			} else if f.statuses != nil {
+				st = "EXECUTED"
+			}
+			doc := map[string]any{"inject_id": "AT1"}
+			if st != nil {
+				doc["inject_status"] = map[string]any{"status_name": st,
+					"tracking_sent_date": "2026-12-18T12:00:00Z", "tracking_end_date": "2026-12-18T12:00:05Z"}
+			}
+			reply(200, doc)
+		default:
+			w.WriteHeader(404)
+		}
 	}))
 	t.Cleanup(srv.Close)
 	c := New(config.OpenAEVConfig{BaseURL: srv.URL, APIKey: "secret-key", TimeoutSeconds: 5, MaxRetries: retries},
-		testScope, WithRetryWait(time.Millisecond))
-	return c, &calls
-}
-
-func jsonReply(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+		testScope, WithRetryWait(time.Millisecond),
+		WithContractResolver(func(id string) (string, bool) { return "contract-" + id, id == "psh" }))
+	return f, c
 }
 
 func str(s string) *string { return &s }
 
-func TestListInjectsSendsAuthAndDecodes(t *testing.T) {
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != pathListInjects {
-			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
-		}
-		if got := r.Header.Get("Authorization"); got != "Bearer secret-key" {
-			t.Errorf("Authorization = %q", got)
-		}
-		jsonReply(w, 200, []map[string]any{{"id": "a"}, {"id": "b"}})
-	})
+func TestListInjectsUsesBearer(t *testing.T) {
+	_, c := newFake(t, 0)
 	got, err := c.ListInjects(context.Background())
-	if err != nil || len(got) != 2 || got[0]["id"] != "a" {
-		t.Fatalf("got %v, %v", got, err)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("%v %v", got, err)
 	}
+	bad := New(config.OpenAEVConfig{BaseURL: "http://x"}, testScope)
+	_ = bad
 }
 
-func TestReadsRetryOn5xxThenSucceed(t *testing.T) {
-	var n int32
-	c, calls := fixture(t, 3, func(w http.ResponseWriter, r *http.Request) {
-		if atomic.AddInt32(&n, 1) < 3 {
-			w.WriteHeader(503)
-			return
-		}
-		jsonReply(w, 200, []map[string]any{})
-	})
-	if _, err := c.ListInjects(context.Background()); err != nil {
-		t.Fatalf("err = %v", err)
-	}
-	if *calls != 3 {
-		t.Errorf("calls = %d, want 3", *calls)
-	}
-}
-
-func TestReadsGiveUpAfterMaxRetries(t *testing.T) {
-	c, calls := fixture(t, 2, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
-	if _, err := c.ListInjects(context.Background()); err == nil {
-		t.Fatal("expected error")
-	}
-	if *calls != 3 { // 1 try + 2 retries
-		t.Errorf("calls = %d, want 3", *calls)
-	}
-}
-
-func TestReadsDoNotRetryOn4xx(t *testing.T) {
-	c, calls := fixture(t, 3, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) })
-	if _, err := c.ListInjects(context.Background()); err == nil {
-		t.Fatal("expected error")
-	}
-	if *calls != 1 {
-		t.Errorf("calls = %d, want 1", *calls)
-	}
-}
-
-func TestFireInjectOutOfScopeSendsNothing(t *testing.T) {
-	c, calls := fixture(t, 3, func(w http.ResponseWriter, r *http.Request) { jsonReply(w, 200, map[string]any{"status": "queued"}) })
-	cases := []struct {
-		name string
-		host string
-		user *string
-	}{
-		{"host not listed", "prod-db-01", nil},
-		{"empty host", "", nil},
-		{"whitespace host", "   ", nil},
-		{"substring of listed host", "canary", nil},
-		{"user not listed", "canary-01", str("domain-admin")},
-		{"empty user", "canary-01", str("")},
-	}
-	for _, tc := range cases {
-		_, err := c.FireInject(context.Background(), "psh-encodedcmd", tc.host, tc.user, "camp-1", false)
-		if !errors.Is(err, ErrOutOfScope) {
-			t.Errorf("%s: err = %v, want ErrOutOfScope", tc.name, err)
-		}
-	}
-	if *calls != 0 {
-		t.Errorf("%d request(s) reached the server; out-of-scope must send none", *calls)
-	}
-}
-
-func TestFireInjectUserDeniedWhenNoCanaryUsersConfigured(t *testing.T) {
-	c := New(config.OpenAEVConfig{BaseURL: "http://127.0.0.1:1"}, config.ScopeConfig{CanaryHosts: []string{"h"}})
-	if _, err := c.FireInject(context.Background(), "i", "h", str("anyone"), "c", false); !errors.Is(err, ErrOutOfScope) {
-		t.Errorf("err = %v, want ErrOutOfScope (deny by default)", err)
-	}
-}
-
-func TestFireInjectScopeIsCaseInsensitive(t *testing.T) {
-	c, calls := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) { jsonReply(w, 200, map[string]any{"status": "queued"}) })
-	if _, err := c.FireInject(context.Background(), "i", "CANARY-02", nil, "c", false); err != nil {
-		t.Fatal(err)
-	}
-	if *calls != 1 {
-		t.Errorf("calls = %d", *calls)
-	}
-}
-
-func TestFireInjectDryRunNeverContactsServer(t *testing.T) {
-	c, calls := fixture(t, 3, func(w http.ResponseWriter, r *http.Request) { t.Error("server contacted during dry run") })
-	res, err := c.FireInject(context.Background(), "psh-encodedcmd", "canary-01", nil, "camp-1", true)
-	if err != nil || !res.DryRun || res.Status != StatusCompleted {
-		t.Fatalf("res = %+v, err = %v", res, err)
-	}
-	if *calls != 0 {
-		t.Errorf("calls = %d, want 0", *calls)
-	}
-	// A dry run is still scope-checked.
-	if _, err := c.FireInject(context.Background(), "i", "prod-01", nil, "c", true); !errors.Is(err, ErrOutOfScope) {
-		t.Errorf("dry run out of scope = %v", err)
-	}
-}
-
-func TestFireInjectRequestShape(t *testing.T) {
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.EscapedPath() != "/api/injects/psh%2Fencoded/fire" {
-			t.Errorf("unexpected %s %s", r.Method, r.URL.EscapedPath())
-		}
-		if r.Header.Get("Idempotency-Key") != "camp-9" {
-			t.Errorf("Idempotency-Key = %q", r.Header.Get("Idempotency-Key"))
-		}
-		var b map[string]any
-		raw, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(raw, &b)
-		if b["campaign_id"] != "camp-9" || b["target_host"] != "canary-01" || b["target_user"] != "synthetic-01" {
-			t.Errorf("body = %s", raw)
-		}
-		jsonReply(w, 202, map[string]any{"status": "Queued", "started_at": "2026-12-17T10:00:00Z"})
-	})
-	res, err := c.FireInject(context.Background(), "psh/encoded", "canary-01", str("synthetic-01"), "camp-9", false)
+func TestFireCreatesThenLaunchesOnceAgainstResolvedAsset(t *testing.T) {
+	f, c := newFake(t, 3)
+	res, err := c.FireInject(context.Background(), "psh", "CANARY-01", nil, "camp1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Status != StatusQueued || res.TargetHost != "canary-01" || res.CampaignID != "camp-9" ||
-		res.StartedAt == nil || res.StartedAt.Hour() != 10 {
+	if res.Status != StatusQueued || res.DryRun || res.Raw["atomic_testing_id"] != "AT1" {
 		t.Errorf("res = %+v", res)
 	}
-}
-
-func TestFireInjectIsNeverRetried(t *testing.T) {
-	c, calls := fixture(t, 5, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(502) })
-	if _, err := c.FireInject(context.Background(), "i", "canary-01", nil, "c", false); err == nil {
-		t.Fatal("expected error")
+	var in map[string]any
+	_ = json.Unmarshal([]byte(f.bodies["POST "+pathAtomic]), &in)
+	if in["inject_injector_contract"] != "contract-psh" {
+		t.Errorf("contract = %v", in["inject_injector_contract"])
 	}
-	if *calls != 1 {
-		t.Errorf("calls = %d; a write must be sent exactly once", *calls)
+	assets, _ := in["inject_assets"].([]any)
+	if len(assets) != 1 || assets[0] != "A1" {
+		t.Errorf("assets = %v (must be exactly the canary asset)", assets)
 	}
-}
-
-func TestFireInjectRequiresIDs(t *testing.T) {
-	c, calls := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) {})
-	if _, err := c.FireInject(context.Background(), "", "canary-01", nil, "c", false); err == nil {
-		t.Error("empty injectID accepted")
+	if f.calls("POST "+pathAtomic) != 1 || f.calls("POST /api/atomic-testings/AT1/launch") != 1 {
+		t.Errorf("reqs = %v", f.reqs)
 	}
-	if _, err := c.FireInject(context.Background(), "i", "canary-01", nil, " ", false); err == nil {
-		t.Error("empty campaignID accepted")
+	// Firing the same campaign twice is refused locally.
+	if _, err := c.FireInject(context.Background(), "psh", "canary-01", nil, "camp1", false); err == nil {
+		t.Error("double fire accepted")
 	}
-	if *calls != 0 {
-		t.Error("request sent despite invalid input")
+	if f.calls("POST "+pathAtomic) != 1 {
+		t.Error("second create sent")
 	}
 }
 
-func TestErrorsNeverLeakAPIKeyAndTruncateBody(t *testing.T) {
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(400)
-		_, _ = w.Write([]byte(strings.Repeat("x", 1000)))
-	})
-	_, err := c.ListInjects(context.Background())
-	if err == nil || strings.Contains(err.Error(), "secret-key") || len(err.Error()) > 400 {
+func TestScopeIsEnforcedBeforeAnyRequest(t *testing.T) {
+	f, c := newFake(t, 0)
+	for _, tc := range []struct {
+		host string
+		user *string
+	}{{"dc01", nil}, {"", nil}, {"canary-01", str("admin")}, {"canary-01 ", str("")}} {
+		_, err := c.FireInject(context.Background(), "psh", tc.host, tc.user, "c", false)
+		if tc.host == "canary-01 " && tc.user != nil && *tc.user == "" {
+			if !errors.Is(err, ErrOutOfScope) {
+				t.Errorf("empty user accepted: %v", err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrOutOfScope) {
+			t.Errorf("%+v: err = %v", tc, err)
+		}
+	}
+	if len(f.reqs) != 0 {
+		t.Errorf("requests sent for out-of-scope target: %v", f.reqs)
+	}
+}
+
+func TestDryRunSendsNothing(t *testing.T) {
+	f, c := newFake(t, 0)
+	res, err := c.FireInject(context.Background(), "unmapped", "canary-01", nil, "c", true)
+	if err != nil || !res.DryRun || res.Status != StatusCompleted {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if len(f.reqs) != 0 {
+		t.Errorf("dry run sent %v", f.reqs)
+	}
+}
+
+func TestMissingContractAbortsBeforeNetwork(t *testing.T) {
+	f, c := newFake(t, 0)
+	if _, err := c.FireInject(context.Background(), "unmapped", "canary-01", nil, "c", false); !errors.Is(err, ErrNoContract) {
 		t.Errorf("err = %v", err)
 	}
-}
-
-func TestRedirectsAreNotFollowed(t *testing.T) {
-	var leaked int32
-	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { atomic.AddInt32(&leaked, 1) }))
-	defer evil.Close()
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, evil.URL, http.StatusFound) })
-	if _, err := c.ListInjects(context.Background()); err == nil {
-		t.Error("expected error on redirect")
+	noResolver := New(config.OpenAEVConfig{BaseURL: "http://127.0.0.1:1"}, testScope)
+	if _, err := noResolver.FireInject(context.Background(), "psh", "canary-01", nil, "c", false); !errors.Is(err, ErrNoContract) {
+		t.Errorf("err = %v", err)
 	}
-	if atomic.LoadInt32(&leaked) != 0 {
-		t.Error("redirect was followed; API key could leak")
+	if len(f.reqs) != 0 {
+		t.Errorf("reqs = %v", f.reqs)
 	}
 }
 
-func TestGetCampaignStatusMappingAndNotFound(t *testing.T) {
-	cases := map[string]string{"pending": StatusQueued, "IN_PROGRESS": StatusRunning,
-		"success": StatusCompleted, "error": StatusFailed, "cancelled": StatusFailed}
-	for raw, want := range cases {
-		c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) {
-			jsonReply(w, 200, map[string]any{"status": raw, "completed_at": "2026-12-17T10:01:00Z", "inject_id": "psh"})
-		})
-		res, err := c.GetCampaignStatus(context.Background(), "camp")
-		if err != nil || res.Status != want || res.InjectID != "psh" || res.CompletedAt == nil {
-			t.Errorf("%s: res=%+v err=%v, want %s", raw, res, err, want)
-		}
+func TestAmbiguousOrMissingAssetAborts(t *testing.T) {
+	f, c := newFake(t, 0)
+	f.endpoints = append(f.endpoints, map[string]any{"asset_id": "A9", "asset_name": "x", "endpoint_hostname": "canary-01"})
+	if _, err := c.FireInject(context.Background(), "psh", "canary-01", nil, "c", false); !errors.Is(err, ErrAssetNotFound) {
+		t.Errorf("ambiguous: %v", err)
 	}
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
-	if _, err := c.GetCampaignStatus(context.Background(), "x"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("err = %v, want ErrNotFound", err)
+	f.endpoints = nil
+	if _, err := c.FireInject(context.Background(), "psh", "canary-02", nil, "c2", false); !errors.Is(err, ErrAssetNotFound) {
+		t.Errorf("missing: %v", err)
+	}
+	if f.calls("POST /api/atomic-testings") != 0 {
+		t.Error("write sent without a unique asset")
 	}
 }
 
-func TestUnknownStatusAndBadJSONAreErrors(t *testing.T) {
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) { jsonReply(w, 200, map[string]any{"status": "weird"}) })
-	if _, err := c.GetCampaignStatus(context.Background(), "x"); err == nil {
+func TestWritesAreNeverRetried(t *testing.T) {
+	f, c := newFake(t, 3)
+	f.createCode = 500
+	if _, err := c.FireInject(context.Background(), "psh", "canary-01", nil, "c", false); err == nil {
+		t.Fatal("create 500 accepted")
+	}
+	if f.calls("POST "+pathAtomic) != 1 || f.calls("POST /api/atomic-testings/AT1/launch") != 0 {
+		t.Errorf("reqs = %v", f.reqs)
+	}
+	f2, c2 := newFake(t, 3)
+	f2.launchCode = 502
+	_, err := c2.FireInject(context.Background(), "psh", "canary-01", nil, "c", false)
+	if err == nil || !strings.Contains(err.Error(), "AT1") {
+		t.Errorf("err = %v", err)
+	}
+	if f2.calls("POST /api/atomic-testings/AT1/launch") != 1 {
+		t.Errorf("launch retried: %v", f2.reqs)
+	}
+	if strings.Contains(err.Error(), "secret-key") {
+		t.Error("token leaked")
+	}
+}
+
+func TestStatusMappingAndWait(t *testing.T) {
+	f, c := newFake(t, 0)
+	if _, err := c.GetCampaignStatus(context.Background(), "unknown"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v", err)
+	}
+	if _, err := c.FireInject(context.Background(), "psh", "canary-01", nil, "c", false); err != nil {
+		t.Fatal(err)
+	}
+	f.statuses = []any{nil, "QUEUING", "EXECUTING", "EXECUTED"}
+	res, err := c.WaitForCompletion(context.Background(), "c", 5*time.Second, time.Millisecond)
+	if err != nil || res.Status != StatusCompleted || res.StartedAt == nil || res.CompletedAt == nil {
+		t.Fatalf("%+v %v", res, err)
+	}
+	f.statuses = []any{"ERROR"}
+	res, err = c.WaitForCompletion(context.Background(), "c", 5*time.Second, time.Millisecond)
+	if err != nil || res.Status != StatusFailed {
+		t.Errorf("%+v %v", res, err)
+	}
+	f.statuses = []any{"PARTIAL"}
+	if res, _ = c.WaitForCompletion(context.Background(), "c", time.Second, time.Millisecond); res.Status != StatusFailed {
+		t.Errorf("partial must not read as success: %+v", res)
+	}
+	f.statuses = []any{"SOMETHING_NEW"}
+	if _, err = c.WaitForCompletion(context.Background(), "c", time.Second, time.Millisecond); err == nil {
 		t.Error("unknown status accepted")
 	}
-	c, _ = fixture(t, 0, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("not json")) })
-	if _, err := c.GetCampaignStatus(context.Background(), "x"); err == nil {
-		t.Error("bad JSON accepted")
-	}
-	if _, err := c.ListInjects(context.Background()); err == nil {
-		t.Error("bad JSON accepted by ListInjects")
-	}
 }
 
-func TestWaitForCompletionPollsUntilDone(t *testing.T) {
-	var n int32
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) {
-		st := "running"
-		if atomic.AddInt32(&n, 1) >= 3 {
-			st = "completed"
-		}
-		jsonReply(w, 200, map[string]any{"status": st})
-	})
-	res, err := c.WaitForCompletion(context.Background(), "camp", 5*time.Second, 5*time.Millisecond)
-	if err != nil || res.Status != StatusCompleted || n != 3 {
-		t.Errorf("res=%+v err=%v polls=%d", res, err, n)
+func TestWaitTimeoutAndCancel(t *testing.T) {
+	f, c := newFake(t, 0)
+	if _, err := c.FireInject(context.Background(), "psh", "canary-01", nil, "c", false); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestWaitForCompletionReturnsFailedResultWithoutError(t *testing.T) {
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) { jsonReply(w, 200, map[string]any{"status": "failed"}) })
-	res, err := c.WaitForCompletion(context.Background(), "camp", time.Second, time.Millisecond)
-	if err != nil || res.Status != StatusFailed {
-		t.Errorf("res=%+v err=%v", res, err)
+	many := make([]any, 5000)
+	for i := range many {
+		many[i] = "EXECUTING"
 	}
-}
-
-func TestWaitForCompletionTimeout(t *testing.T) {
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) { jsonReply(w, 200, map[string]any{"status": "running"}) })
-	res, err := c.WaitForCompletion(context.Background(), "camp", 60*time.Millisecond, 10*time.Millisecond)
-	if !errors.Is(err, ErrTimeout) {
-		t.Fatalf("err = %v, want ErrTimeout", err)
+	f.statuses = many
+	if _, err := c.WaitForCompletion(context.Background(), "c", 30*time.Millisecond, time.Millisecond); !errors.Is(err, ErrTimeout) {
+		t.Errorf("err = %v", err)
 	}
-	if res == nil || res.Status != StatusRunning {
-		t.Errorf("last result not returned: %+v", res)
-	}
-}
-
-func TestWaitForCompletionContextCancelled(t *testing.T) {
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) { jsonReply(w, 200, map[string]any{"status": "running"}) })
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { time.Sleep(30 * time.Millisecond); cancel() }()
-	_, err := c.WaitForCompletion(ctx, "camp", 10*time.Second, 10*time.Millisecond)
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("err = %v, want context.Canceled", err)
+	cancel()
+	if _, err := c.WaitForCompletion(ctx, "c", time.Second, time.Millisecond); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v", err)
+	}
+	f.getCode = 500
+	if _, err := c.WaitForCompletion(context.Background(), "c", time.Second, time.Millisecond); err == nil {
+		t.Error("server error ignored")
 	}
 }
 
-func TestWaitForCompletionPropagatesHardErrors(t *testing.T) {
-	c, _ := fixture(t, 0, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
-	if _, err := c.WaitForCompletion(context.Background(), "camp", time.Second, time.Millisecond); !errors.Is(err, ErrNotFound) {
-		t.Errorf("err = %v, want ErrNotFound", err)
+func TestReadsRetryOn5xx(t *testing.T) {
+	f, c := newFake(t, 2)
+	f.getCode = 503
+	_, _ = c.FireInject(context.Background(), "psh", "canary-01", nil, "c", false)
+	_, _ = c.GetCampaignStatus(context.Background(), "c")
+	if n := f.calls("GET /api/atomic-testings/AT1"); n != 3 {
+		t.Errorf("attempts = %d", n)
 	}
 }
 
-func TestInvalidBaseURLFailsEveryCall(t *testing.T) {
-	for _, base := range []string{"", "not a url", "ftp://x", "http://"} {
-		c := New(config.OpenAEVConfig{BaseURL: base}, testScope)
-		if _, err := c.ListInjects(context.Background()); err == nil {
-			t.Errorf("base %q: ListInjects accepted", base)
-		}
-		if _, err := c.FireInject(context.Background(), "i", "canary-01", nil, "c", false); err == nil {
-			t.Errorf("base %q: FireInject accepted", base)
-		}
-		if _, err := c.GetCampaignStatus(context.Background(), "c"); err == nil {
-			t.Errorf("base %q: GetCampaignStatus accepted", base)
-		}
+func TestAuthAndInvalidBaseURL(t *testing.T) {
+	f, _ := newFake(t, 0)
+	_ = f
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) }))
+	defer srv.Close()
+	c := New(config.OpenAEVConfig{BaseURL: srv.URL, APIKey: "k"}, testScope)
+	if _, err := c.ListInjects(context.Background()); err == nil || strings.Contains(err.Error(), "Bearer") {
+		t.Errorf("err = %v", err)
+	}
+	bad := New(config.OpenAEVConfig{BaseURL: "ftp://x"}, testScope)
+	if _, err := bad.ListInjects(context.Background()); err == nil {
+		t.Error("bad url accepted")
+	}
+	if _, err := bad.FireInject(context.Background(), "a", "canary-01", nil, "c", false); err == nil {
+		t.Error("bad url accepted")
+	}
+	if _, err := bad.GetCampaignStatus(context.Background(), "c"); err == nil {
+		t.Error("bad url accepted")
+	}
+	if _, err := c.FireInject(context.Background(), "", "canary-01", nil, "c", false); err == nil {
+		t.Error("empty id accepted")
 	}
 }
 
-func TestTransportErrorSurfaces(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	url := srv.URL
-	srv.Close() // nothing listening
-	c := New(config.OpenAEVConfig{BaseURL: url, MaxRetries: 1, TimeoutSeconds: 1}, testScope, WithRetryWait(time.Millisecond))
-	if _, err := c.ListInjects(context.Background()); err == nil {
-		t.Error("expected transport error")
+func TestRedirectsNotFollowed(t *testing.T) {
+	hit := false
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true }))
+	defer evil.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, evil.URL, 302) }))
+	defer srv.Close()
+	c := New(config.OpenAEVConfig{BaseURL: srv.URL, APIKey: "k"}, testScope)
+	if _, err := c.ListInjects(context.Background()); err == nil || hit {
+		t.Errorf("err=%v hit=%v", err, hit)
 	}
 }

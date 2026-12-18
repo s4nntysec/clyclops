@@ -80,7 +80,13 @@ func run(ctx context.Context, cfgPath string) error {
 
 	audit := auditlog.New(st)
 	siemClient := siem.New(cfg.SIEM)
-	oaev := openaev.New(cfg.OpenAEV, cfg.Scope)
+	oaev := openaev.New(cfg.OpenAEV, cfg.Scope, openaev.WithContractResolver(func(id string) (string, bool) {
+		spec, err := cat.Get(id)
+		if err != nil || spec.InjectorContractID == "" {
+			return "", false
+		}
+		return spec.InjectorContractID, true
+	}))
 	gate := approval.New(st, audit, approval.Options{})
 	corr := correlator.New(siemClient, st, audit, correlator.Options{IngestionGrace: 30 * time.Second, MaxResults: cfg.Scope.MaxEventsPerCampaign})
 	gaps := gapanalyzer.New(siemClient, st, audit)
