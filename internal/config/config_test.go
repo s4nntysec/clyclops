@@ -154,3 +154,18 @@ func TestSIEMTLSPinAndCAFile(t *testing.T) {
 		}
 	}
 }
+
+func TestLLMConfig(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load("")
+	if err != nil || cfg.LLM.APIKey != "" {
+		t.Fatalf("default: %+v %v", cfg.LLM, err)
+	}
+	t.Setenv("CYCLOPS_LLM_API_KEY", " sk-x ")
+	t.Setenv("CYCLOPS_LLM_MODEL", "m1")
+	t.Setenv("CYCLOPS_LLM_BASE_URL", "https://llm.example")
+	cfg, err = Load("")
+	if err != nil || cfg.LLM.APIKey != "sk-x" || cfg.LLM.Model != "m1" || cfg.LLM.BaseURL != "https://llm.example" {
+		t.Errorf("llm = %+v %v", cfg.LLM, err)
+	}
+}

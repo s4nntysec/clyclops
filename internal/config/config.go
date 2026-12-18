@@ -50,6 +50,7 @@ type Config struct {
 	DB      DBConfig
 	OpenAEV OpenAEVConfig
 	SIEM    SIEMConfig
+	LLM     LLMConfig
 	Scope   ScopeConfig
 	Auth    AuthConfig
 	Server  ServerConfig
@@ -84,6 +85,14 @@ type OpenAEVConfig struct {
 	APIKey         string // secret — never logged
 	TimeoutSeconds int
 	MaxRetries     int
+}
+
+// LLMConfig configures the autonomous-mission planner. With no APIKey the
+// deterministic heuristic planner is used instead (no network, no LLM).
+type LLMConfig struct {
+	APIKey  string // secret — never logged
+	Model   string
+	BaseURL string
 }
 
 // SIEMConfig holds connectivity settings for the FortiSIEM REST API used to
@@ -156,6 +165,9 @@ func Load(configPath string) (*Config, error) {
 		"siem.rate_limit_rps":           "CYCLOPS_FORTISIEM_RATE_LIMIT_RPS",
 		"siem.tls_pin_sha256":           "CYCLOPS_FORTISIEM_TLS_PIN_SHA256",
 		"siem.ca_file":                  "CYCLOPS_FORTISIEM_CA_FILE",
+		"llm.api_key":                   "CYCLOPS_LLM_API_KEY",
+		"llm.model":                     "CYCLOPS_LLM_MODEL",
+		"llm.base_url":                  "CYCLOPS_LLM_BASE_URL",
 		"scope.canary_hosts":            "CYCLOPS_CANARY_HOSTS",
 		"scope.canary_users":            "CYCLOPS_CANARY_USERS",
 		"scope.max_events_per_campaign": "CYCLOPS_MAX_EVENTS_PER_CAMPAIGN",
@@ -188,6 +200,11 @@ func Load(configPath string) (*Config, error) {
 			RateLimitRPS:   v.GetFloat64("siem.rate_limit_rps"),
 			TLSPinSHA256:   strings.TrimSpace(v.GetString("siem.tls_pin_sha256")),
 			CAFile:         strings.TrimSpace(v.GetString("siem.ca_file")),
+		},
+		LLM: LLMConfig{
+			APIKey:  strings.TrimSpace(v.GetString("llm.api_key")),
+			Model:   strings.TrimSpace(v.GetString("llm.model")),
+			BaseURL: strings.TrimSpace(v.GetString("llm.base_url")),
 		},
 		Scope: ScopeConfig{
 			CanaryHosts:          csvSlice(v, "scope.canary_hosts"),

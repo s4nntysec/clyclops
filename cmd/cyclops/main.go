@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/soow-sigma/cyclops/internal/agent"
 	"github.com/soow-sigma/cyclops/internal/approval"
 	"github.com/soow-sigma/cyclops/internal/auditlog"
 	"github.com/soow-sigma/cyclops/internal/catalog"
@@ -112,6 +113,14 @@ func run(ctx context.Context, cfgPath string) error {
 		return err
 	}
 
+	var missionPlanner agent.Planner = agent.Heuristic{}
+	if cfg.LLM.APIKey != "" {
+		p, err := agent.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.Model, cfg.LLM.BaseURL, 0)
+		if err != nil {
+			return fmt.Errorf("llm planner: %w", err)
+		}
+		missionPlanner = p
+	}
 	orch := orchestrator.New(orchestrator.Dependencies{Catalog: cat, Store: st, OpenAEV: oaev, Correlator: corr,
 		Analyzer: gaps, Writer: writer, Gate: gate, Audit: audit, Publisher: srv.Broker()},
 		orchestrator.Options{Scope: cfg.Scope, IngestionGrace: 30 * time.Second})
@@ -123,7 +132,16 @@ func run(ctx context.Context, cfgPath string) error {
 		log.Printf("cyclops: marked %d orphaned campaign(s) as error", n)
 	}
 
+	missions := agent.New(st, orch, cat, missionPlanner, audit, agent.Options{Scope: cfg.Scope})
+	if n, err := missions.RecoverOrphans(ctx); err != nil {
+		log.Printf("cyclops: recover missions: %v", err)
+	} else if n > 0 {
+		log.Printf("cyclops: marked %d orphaned mission(s) as error", n)
+	}
+	log.Printf("cyclops: mission planner: %s", missionPlanner.Name())
+
 	handlers.Register(srv, handlers.Deps{
+		Missions: st, MissionRunner: missions,
 		Orch: orch, Gate: gate, Store: st, Audit: audit,
 		Board: scoreboard.New(cat, st, scoreboard.Options{}), Planner: planner.New(cat, st, audit, planner.Options{}),
 		Catalog: cat, Config: cfg, Stream: srv.Broker(),
@@ -145,6 +163,9 @@ func run(ctx context.Context, cfgPath string) error {
 	<-done
 	sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	if err := missions.Shutdown(sctx); err != nil && !errors.Is(err, context.Canceled) {
+		log.Printf("cyclops: missions shutdown: %v", err)
+	}
 	if err := orch.Shutdown(sctx); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("cyclops: orchestrator shutdown: %v", err)
 	}

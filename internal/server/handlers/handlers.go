@@ -89,7 +89,10 @@ type Deps struct {
 	Board   Board
 	Planner Plan
 	Catalog *catalog.Catalog
-	Config  *config.Config
+	// Missions (optional): autonomous missions API, mounted only when both are set.
+	Missions      MissionStore
+	MissionRunner MissionRunner
+	Config        *config.Config
 	// Stream serves the SSE feed of a campaign ({id} URL param); pass the server's Broker.
 	Stream http.Handler
 	// Health maps a dependency name (database, openaev, siem) to its probe.
@@ -104,6 +107,9 @@ func Register(s *server.Server, d Deps) {
 	}
 	a := &api{Deps: d}
 	s.MountAPI("/campaigns", a.campaignsRouter())
+	if d.Missions != nil && d.MissionRunner != nil {
+		s.MountAPI("/missions", a.missionsRouter())
+	}
 	s.MountAPI("/approvals", a.approvalsRouter())
 	s.MountAPI("/sigma", a.sigmaRouter())
 	s.MountAPI("/scoreboard", a.scoreboardRouter())

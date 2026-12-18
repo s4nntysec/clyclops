@@ -249,6 +249,7 @@ type rig struct {
 	srv  *server.Server
 	camp *storage.Campaign
 	rule *storage.SigmaRule
+	miss *fakeMissions
 }
 
 func newRig(t *testing.T) *rig {
@@ -279,12 +280,13 @@ func newRig(t *testing.T) *rig {
 	rule := &storage.SigmaRule{ID: uuid.New(), TechniqueID: "T1059.001", Title: "R", Status: "draft", SigmaYAML: "title: R", GeneratedBy: "cyclops"}
 	rg := &rig{orch: &fakeOrch{}, gate: &fakeGate{}, au: &fakeAudit{res: &auditlog.ChainResult{Valid: true, EntriesChecked: 7}},
 		plan: &fakePlan{}, cfg: cfg, toks: map[string]string{}, srv: srv, camp: camp, rule: rule}
+	rg.miss = newFakeMissions()
 	rg.st = &fakeStore{camps: map[uuid.UUID]*storage.Campaign{camp.ID: camp}, rules: map[uuid.UUID]*storage.SigmaRule{rule.ID: rule}}
 	rg.orch.submit = func(r orchestrator.SubmitRequest) (*orchestrator.SubmitResult, error) {
 		return &orchestrator.SubmitResult{Campaign: &storage.Campaign{ID: uuid.New(), Status: "planned"}}, nil
 	}
 	Register(srv, Deps{Orch: rg.orch, Gate: rg.gate, Store: rg.st, Audit: rg.au, Board: fakeBoard{sum: &scoreboard.Summary{Days: 30, OpenGaps: map[string]int{"rule_gap": 1}}},
-		Planner: rg.plan, Catalog: cat, Config: cfg, Stream: srv.Broker(),
+		Planner: rg.plan, Catalog: cat, Config: cfg, Stream: srv.Broker(), Missions: rg.miss, MissionRunner: rg.miss,
 		Health: map[string]HealthCheck{"database": func(context.Context) error { return nil },
 			"siem": func(context.Context) error { return errors.New("dial tcp 10.0.0.5: password=SUPER-SECRET-SIEM") }}})
 	rg.h = srv.Handler()
