@@ -1,0 +1,23 @@
+package catalog
+
+// InjectSpec describes one pre-approved simulation inject and the detection
+// telemetry expected when it runs. It mirrors the catalog/injects.yaml schema.
+type InjectSpec struct {
+	ID                     string         `yaml:"id"`
+	TechniqueID            string         `yaml:"technique_id"`
+	TechniqueName          string         `yaml:"technique_name"`
+	Tactic                 string         `yaml:"tactic"`
+	Description            string         `yaml:"description"`
+	DataSources            []string       `yaml:"data_sources"`
+	ExpectedEventIDs       []string       `yaml:"expected_event_ids"`
+	DetectionWindowSeconds int            `yaml:"detection_window_seconds"`
+	BlastRadius            string         `yaml:"blast_radius"`
+	Approved               bool           `yaml:"approved"`
+	CostEstimate           string         `yaml:"cost_estimate"`
+	SigmaTemplate          string         `yaml:"sigma_template"`
+	Metadata               map[string]any `yaml:"metadata,omitempty"`
+}
+
+type file struct {
+	Injects []InjectSpec `yaml:"injects"`
+}
