@@ -6,3 +6,4 @@ web/.next/
 *.env
 .env*
 coverage.out
+!.env.example

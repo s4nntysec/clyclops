@@ -210,6 +210,26 @@ func (a *api) planRouter() http.Handler {
 	return r
 }
 
+// ---- scope (any authenticated user) ----
+
+// scopeRouter exposes the canary allow-list (read-only) so the UI can offer
+// only valid targets. The server still enforces scope on every submit.
+func (a *api) scopeRouter() http.Handler {
+	r := chi.NewRouter()
+	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
+		server.WriteJSON(w, http.StatusOK, map[string]any{
+			"canary_hosts": nonNil(a.Config.Scope.CanaryHosts), "canary_users": nonNil(a.Config.Scope.CanaryUsers)})
+	})
+	return r
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
 // ---- settings (admin) ----
 
 func (a *api) settingsRouter() http.Handler {

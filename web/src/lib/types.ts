@@ -1,0 +1,94 @@
+// Types mirror the snake_case views in internal/server/handlers/views.go.
+
+export type Role = 'operator' | 'reviewer' | 'admin'
+export type CampaignStatus = 'planned' | 'running' | 'completed' | 'aborted' | 'error'
+export type Verdict = 'detected' | 'partial' | 'miss' | 'inconclusive'
+export type GapType = 'telemetry_gap' | 'rule_gap' | 'rule_silent' | 'tuning_gap'
+export type SigmaStatus = 'draft' | 'pending_review' | 'approved' | 'promoted' | 'rejected'
+
+export interface User { id: string; username: string; role: Role }
+
+export interface Campaign {
+  id: string
+  technique_id: string
+  inject_id: string
+  target_host: string
+  target_user: string | null
+  status: CampaignStatus
+  mode: 'measure' | 'execute'
+  initiated_by: string
+  authorized_by: string | null
+  t0: string | null
+  t_expected_end: string | null
+  verdict: Verdict | null
+  mttd_seconds: number | null
+  created_at: string
+  updated_at: string
+}
+export interface VerdictInfo {
+  id: string; verdict: Verdict; mttd_seconds: number | null; events_found: number
+  target_host: string; t0: string; t_queried: string
+}
+export interface Gap {
+  id: string; technique_id: string; gap_type: GapType; description: string
+  sigma_rule_id: string | null; resolved: boolean; created_at: string
+}
+export interface SigmaRule {
+  id: string; technique_id: string; title: string; status: SigmaStatus; generated_by: string
+  reviewed_by: string | null; promoted_by: string | null; pr_url: string | null
+  sigma_yaml?: string; created_at: string; updated_at: string
+}
+export interface Approval {
+  id: string; entity_type: string; entity_id: string; requested_by: string; requested_at: string
+  status: 'pending' | 'approved' | 'rejected' | 'expired'
+  decided_by: string | null; decided_at: string | null; reason: string | null; expires_at: string
+}
+export interface CampaignDetail {
+  campaign: Campaign; verdict: VerdictInfo | null; gaps: Gap[]; sigma_rules: SigmaRule[]; approval: Approval | null
+}
+export interface Page<T> { items: T[]; total: number; limit: number; offset: number }
+export interface Inject {
+  id: string; technique_id: string; technique_name: string; tactic: string; description: string
+  data_sources: string[]; expected_event_ids: string[]; detection_window_seconds: number
+  blast_radius: 'low' | 'medium' | 'high'; approved: boolean; cost_estimate: string
+}
+export interface Summary {
+  days: number; since: string; until: string; campaigns: number; detected: number; partial: number
+  miss: number; inconclusive: number; conclusive: number
+  has_data: boolean // false => rates are null: show "no data", never 0%
+  detection_rate: number | null; partial_rate: number | null
+  mttd_p50_seconds: number | null; mttd_p95_seconds: number | null
+  campaigns_last_7d: number; open_gaps: Record<GapType, number>
+}
+export interface Tactic {
+  tactic: string; techniques_total: number; techniques_tested: number; techniques_detected: number
+  detected: number; partial: number; miss: number; inconclusive: number; detection_rate: number | null
+}
+export interface TrendPoint { start: string; value: number | null; samples: number }
+export interface AuditEntry {
+  seq: number; event_id: string; entity_type: string; entity_id: string; action: string
+  actor: string; payload: Record<string, unknown>; event_hash: string; created_at: string
+}
+export interface ChainResult { valid: boolean; broken_at_seq: number | null; entries_checked: number }
+export interface Suggestion {
+  inject_id: string; technique_id: string; tactic: string; blast_radius: string; source: string
+  score: number; reason: string; queue_item_id?: string
+}
+export interface CoverageGap {
+  technique_id: string; technique_name: string; tactic: string; reason: string; last_tested: string | null
+}
+export interface Scope { canary_hosts: string[]; canary_users: string[] }
+export interface Settings {
+  scope: { canary_hosts: string[]; canary_users: string[]; max_events_per_campaign: number }
+  openaev: { base_url: string; timeout_seconds: number; max_retries: number; api_key_configured: boolean }
+  siem: { base_url: string; username: string; timeout_seconds: number; rate_limit_rps: number; password_configured: boolean }
+  server: { port: number; session_ttl_hours: number }
+  read_only: boolean
+}
+export type Health = Record<string, { ok: boolean; error?: string }>
+
+export type SSEEvent =
+  | { type: 'status'; data: { status: CampaignStatus; verdict?: Verdict; mttd_seconds?: number; t0?: string } }
+  | { type: 'gap'; data: { gap_type: GapType; technique_id: string } }
+  | { type: 'sigma'; data: { sigma_rule_id: string; title: string; status: SigmaStatus } }
+  | { type: 'done'; data: Record<string, never> }

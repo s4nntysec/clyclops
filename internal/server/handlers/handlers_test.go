@@ -338,7 +338,7 @@ func TestEveryRouteRequiresAuthentication(t *testing.T) {
 		{"POST", "/approvals/" + id + "/reject"}, {"GET", "/sigma"}, {"GET", "/sigma/" + id}, {"POST", "/sigma/" + id + "/promote"},
 		{"POST", "/sigma/" + id + "/reject"}, {"POST", "/sigma/" + id + "/approve"}, {"GET", "/scoreboard"}, {"GET", "/scoreboard/tactics"},
 		{"GET", "/scoreboard/trend"}, {"GET", "/catalog"}, {"GET", "/catalog/x"}, {"GET", "/audit"}, {"POST", "/audit/verify"},
-		{"GET", "/plan"}, {"GET", "/plan/gaps"}, {"POST", "/plan/enqueue"}, {"GET", "/settings"}, {"PUT", "/settings"}, {"GET", "/settings/healthcheck"},
+		{"GET", "/plan"}, {"GET", "/plan/gaps"}, {"POST", "/plan/enqueue"}, {"GET", "/scope"}, {"GET", "/settings"}, {"PUT", "/settings"}, {"GET", "/settings/healthcheck"},
 	} {
 		if rec := r.do("", rt[0], "/api/v1"+rt[1], "{}"); rec.Code != 401 {
 			t.Errorf("%s %s without token => %d", rt[0], rt[1], rec.Code)
@@ -778,5 +778,21 @@ func TestHelpers(t *testing.T) {
 	rec := httptest.NewRecorder()
 	if !emptyBodyOK(rec, httptest.NewRequest("POST", "/", nil), &struct{}{}) {
 		t.Error("empty body must be accepted")
+	}
+}
+
+func TestScopeIsReadableByEveryRoleAndHasNoSecrets(t *testing.T) {
+	r := newRig(t)
+	for _, who := range []string{"op", "rev", "adm"} {
+		rec := r.do(who, "GET", "/api/v1/scope", "")
+		want(t, rec, 200)
+		m := decode(t, rec)
+		if h := m["canary_hosts"].([]any); len(h) != 1 || h[0] != "canary-01" || len(m) != 2 {
+			t.Errorf("%s: scope = %v", who, m)
+		}
+	}
+	r.cfg.Scope.CanaryUsers = nil
+	if m := decode(t, r.do("op", "GET", "/api/v1/scope", "")); m["canary_users"] == nil {
+		t.Error("nil list must serialise as []")
 	}
 }

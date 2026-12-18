@@ -1,0 +1,39 @@
+# Secrets come from .env (see .env.example); there are deliberately no defaults.
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: cyclops
+      POSTGRES_USER: cyclops
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cyclops"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  cyclops:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      CYCLOPS_DB_URL: postgresql://cyclops:${POSTGRES_PASSWORD}@postgres:5432/cyclops?sslmode=disable
+      CYCLOPS_OPENAEV_BASE_URL: ${CYCLOPS_OPENAEV_BASE_URL:?}
+      CYCLOPS_OPENAEV_API_KEY: ${CYCLOPS_OPENAEV_API_KEY:?}
+      CYCLOPS_FORTISIEM_BASE_URL: ${CYCLOPS_FORTISIEM_BASE_URL:?}
+      CYCLOPS_FORTISIEM_USERNAME: ${CYCLOPS_FORTISIEM_USERNAME:?}
+      CYCLOPS_FORTISIEM_PASSWORD: ${CYCLOPS_FORTISIEM_PASSWORD:?}
+      CYCLOPS_CANARY_HOSTS: ${CYCLOPS_CANARY_HOSTS:?}
+      CYCLOPS_CANARY_USERS: ${CYCLOPS_CANARY_USERS:-}
+      CYCLOPS_SECRET_BACKEND: env
+      CYCLOPS_SERVER_JWT_SECRET: ${CYCLOPS_SERVER_JWT_SECRET:?}
+      CYCLOPS_AUTH_INITIAL_ADMIN_USER: ${CYCLOPS_AUTH_INITIAL_ADMIN_USER:-admin}
+      CYCLOPS_AUTH_INITIAL_ADMIN_PASSWORD: ${CYCLOPS_AUTH_INITIAL_ADMIN_PASSWORD:?}
+
+volumes:
+  pgdata:

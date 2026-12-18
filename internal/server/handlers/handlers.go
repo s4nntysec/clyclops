@@ -110,6 +110,7 @@ func Register(s *server.Server, d Deps) {
 	s.MountAPI("/catalog", a.catalogRouter())
 	s.MountAPI("/audit", a.auditRouter())
 	s.MountAPI("/plan", a.planRouter())
+	s.MountAPI("/scope", a.scopeRouter())
 	s.MountAPI("/settings", a.settingsRouter(), server.RoleAdmin)
 }
 

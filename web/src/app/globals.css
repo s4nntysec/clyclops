@@ -1,0 +1,12 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+body { @apply bg-slate-950 text-slate-200 antialiased; }
+a { @apply text-sky-400 hover:text-sky-300; }
+input, select, textarea { @apply rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-slate-100 outline-none focus:border-sky-500; }
+label { @apply block text-xs font-medium uppercase tracking-wide text-slate-400; }
+table { @apply w-full text-left text-sm; }
+th { @apply border-b border-slate-800 px-3 py-2 text-xs font-semibold uppercase tracking-wide text-slate-400; }
+td { @apply border-b border-slate-900 px-3 py-2 align-top; }
