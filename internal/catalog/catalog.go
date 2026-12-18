@@ -50,6 +50,11 @@ func (c *Catalog) Get(id string) (*InjectSpec, error) {
 	return &cp, nil
 }
 
+// All returns a copy of every inject, approved or not, in file order.
+func (c *Catalog) All() []InjectSpec {
+	return append([]InjectSpec{}, c.injects...)
+}
+
 // ListApproved returns only injects with approved: true.
 func (c *Catalog) ListApproved() []InjectSpec {
 	out := []InjectSpec{}

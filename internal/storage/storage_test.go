@@ -234,6 +234,84 @@ func TestFindOpenSigmaRuleAndLinkGap(t *testing.T) {
 	}
 }
 
+func TestInjectStats(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	mk := func(inject, status string, verdict *string, t0 time.Time) *Campaign {
+		c := &Campaign{TechniqueID: "T1059.001", InjectID: inject, TargetHost: "canary-01",
+			Status: "planned", Mode: "execute", InitiatedBy: "a", T0: &t0}
+		if err := s.InsertCampaign(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		// Like the real flow: the verdict arrives with a later status update.
+		if err := s.UpdateCampaignStatus(ctx, c.ID, status, CampaignUpdate{Verdict: verdict}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	old, recent := now.Add(-48*time.Hour), now.Add(-time.Hour)
+	mk("a", "completed", str("detected"), old)
+	latest := mk("a", "completed", str("miss"), recent)
+	mk("a", "completed", nil, now)       // dry-run style: no verdict, must not count as a run
+	mk("a", "running", nil, now)         // active
+	mk("a", "aborted", str("miss"), now) // aborted: must not count
+	mk("b", "planned", nil, now)         // never actually run
+
+	v := &Verdict{CampaignID: latest.ID, TechniqueID: "T1059.001", InjectID: "a", TargetHost: "h",
+		T0: recent, TQueried: now, Verdict: "miss", SIEMQuery: "q"}
+	_ = s.InsertVerdict(ctx, v)
+	g1 := &Gap{CampaignID: latest.ID, VerdictID: v.ID, TechniqueID: "T1059.001", GapType: "rule_gap", Description: "d"}
+	g2 := &Gap{CampaignID: latest.ID, VerdictID: v.ID, TechniqueID: "T1059.001", GapType: "telemetry_gap", Description: "d", Resolved: true}
+	_ = s.InsertGap(ctx, g1)
+	_ = s.InsertGap(ctx, g2)
+
+	stats, err := s.InjectStats(ctx)
+	if err != nil || len(stats) != 2 {
+		t.Fatalf("stats = %+v, %v", stats, err)
+	}
+	a, b := stats[0], stats[1]
+	if a.InjectID != "a" || a.Active != 1 || a.OpenGaps != 1 || a.LastVerdict == nil || *a.LastVerdict != "miss" ||
+		a.LastRun == nil || !a.LastRun.Equal(recent) {
+		t.Errorf("a = %+v", a)
+	}
+	if b.InjectID != "b" || b.Active != 1 || b.LastRun != nil || b.LastVerdict != nil || b.OpenGaps != 0 {
+		t.Errorf("b = %+v", b)
+	}
+}
+
+func TestPlanQueue(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	lo := &PlanItem{InjectID: "a", Priority: 3, Reason: "r", RequestedBy: "alice"}
+	hi := &PlanItem{InjectID: "b", Priority: 9, Reason: "r", RequestedBy: "alice"}
+	for _, p := range []*PlanItem{lo, hi} {
+		if err := s.InsertPlanItem(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if hi.Status != "pending" || hi.ID == uuid.Nil {
+		t.Errorf("hi = %+v", hi)
+	}
+	if err := s.InsertPlanItem(ctx, &PlanItem{InjectID: "c", Priority: 11, Reason: "r", RequestedBy: "a"}); err == nil {
+		t.Error("priority 11 accepted; CHECK must reject")
+	}
+	list, err := s.ListPendingPlanItems(ctx)
+	if err != nil || len(list) != 2 || list[0].InjectID != "b" {
+		t.Fatalf("list = %+v, %v (want highest priority first)", list, err)
+	}
+	if err := s.UpdatePlanItemStatus(ctx, hi.ID, "consumed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdatePlanItemStatus(ctx, hi.ID, "cancelled"); !errors.Is(err, ErrNotPending) {
+		t.Errorf("second transition = %v, want ErrNotPending", err)
+	}
+	if err := s.UpdatePlanItemStatus(ctx, uuid.New(), "consumed"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown = %v, want ErrNotFound", err)
+	}
+	if list, _ := s.ListPendingPlanItems(ctx); len(list) != 1 || list[0].InjectID != "a" {
+		t.Errorf("consumed item still pending: %+v", list)
+	}
+}
+
 func TestUsers(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
 	u := &User{Username: "admin", PasswordHash: "$2a$hash", Role: "admin"}

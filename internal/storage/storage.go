@@ -25,8 +25,9 @@ var (
 	ErrNotFound = errors.New("storage: not found")
 	// ErrDuplicate means a unique constraint was violated.
 	ErrDuplicate = errors.New("storage: duplicate")
-	// ErrNotPending means an approval was already decided or has expired.
-	ErrNotPending = errors.New("storage: approval is not pending")
+	// ErrNotPending means an approval or queue item was already decided, consumed
+	// or has expired.
+	ErrNotPending = errors.New("storage: item is not pending")
 	// ErrChainConflict means an audit append did not extend the current head.
 	ErrChainConflict = errors.New("storage: audit chain conflict")
 )

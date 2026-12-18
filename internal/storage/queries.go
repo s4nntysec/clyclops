@@ -264,6 +264,86 @@ func (s *Store) LinkGapToSigmaRule(ctx context.Context, gapID, ruleID uuid.UUID)
 	return nil
 }
 
+// -------------------------------------------------------------------- planning
+
+// InjectStats returns one InjectStat per inject that has any campaign. Only
+// completed campaigns with a verdict count as "run": dry runs and aborted or
+// errored campaigns are not evidence that the inject was actually tested.
+func (s *Store) InjectStats(ctx context.Context) ([]InjectStat, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT c.inject_id,
+		  count(*) FILTER (WHERE c.status IN ('planned','running')),
+		  max(COALESCE(c.t0, c.created_at)) FILTER (WHERE c.status='completed' AND c.verdict IS NOT NULL),
+		  (SELECT c2.verdict FROM campaigns c2
+		     WHERE c2.inject_id=c.inject_id AND c2.status='completed' AND c2.verdict IS NOT NULL
+		     ORDER BY COALESCE(c2.t0, c2.created_at) DESC, c2.id LIMIT 1),
+		  (SELECT count(*) FROM gaps g JOIN campaigns c3 ON c3.id=g.campaign_id
+		     WHERE c3.inject_id=c.inject_id AND NOT g.resolved)
+		FROM campaigns c GROUP BY c.inject_id ORDER BY c.inject_id`)
+	if err != nil {
+		return nil, mapErr("storage.InjectStats", err)
+	}
+	defer rows.Close()
+	out := []InjectStat{}
+	for rows.Next() {
+		var st InjectStat
+		if err := rows.Scan(&st.InjectID, &st.Active, &st.LastRun, &st.LastVerdict, &st.OpenGaps); err != nil {
+			return nil, mapErr("storage.InjectStats", err)
+		}
+		out = append(out, st)
+	}
+	return out, mapErr("storage.InjectStats", rows.Err())
+}
+
+// InsertPlanItem stores a pending queue item and fills ID and timestamps.
+func (s *Store) InsertPlanItem(ctx context.Context, p *PlanItem) error {
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO plan_queue (inject_id, priority, reason, requested_by)
+		VALUES ($1,$2,$3,$4) RETURNING id, status, created_at, updated_at`,
+		p.InjectID, p.Priority, p.Reason, p.RequestedBy,
+	).Scan(&p.ID, &p.Status, &p.CreatedAt, &p.UpdatedAt)
+	return mapErr("storage.InsertPlanItem", err)
+}
+
+// ListPendingPlanItems returns pending items, highest priority first then oldest.
+func (s *Store) ListPendingPlanItems(ctx context.Context) ([]PlanItem, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, inject_id, priority, reason, requested_by, status, created_at, updated_at
+		FROM plan_queue WHERE status='pending' ORDER BY priority DESC, created_at, id`)
+	if err != nil {
+		return nil, mapErr("storage.ListPendingPlanItems", err)
+	}
+	defer rows.Close()
+	out := []PlanItem{}
+	for rows.Next() {
+		var p PlanItem
+		if err := rows.Scan(&p.ID, &p.InjectID, &p.Priority, &p.Reason, &p.RequestedBy,
+			&p.Status, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			return nil, mapErr("storage.ListPendingPlanItems", err)
+		}
+		out = append(out, p)
+	}
+	return out, mapErr("storage.ListPendingPlanItems", rows.Err())
+}
+
+// UpdatePlanItemStatus moves a pending item to consumed or cancelled. It
+// returns ErrNotPending if the item was already moved, ErrNotFound if unknown.
+func (s *Store) UpdatePlanItemStatus(ctx context.Context, id uuid.UUID, status string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE plan_queue SET status=$2, updated_at=now()
+		WHERE id=$1 AND status='pending'`, id, status)
+	if err != nil {
+		return mapErr("storage.UpdatePlanItemStatus", err)
+	}
+	if tag.RowsAffected() == 0 {
+		var cur string
+		if err := s.pool.QueryRow(ctx, `SELECT status FROM plan_queue WHERE id=$1`, id).Scan(&cur); err != nil {
+			return mapErr("storage.UpdatePlanItemStatus", err)
+		}
+		return fmt.Errorf("storage.UpdatePlanItemStatus: %w", ErrNotPending)
+	}
+	return nil
+}
+
 // -------------------------------------------------------------------- users
 
 // InsertUser stores u and fills ID and CreatedAt. Returns ErrDuplicate if the

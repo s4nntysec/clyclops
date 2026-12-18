@@ -66,6 +66,18 @@ func TestLoadErrors(t *testing.T) {
 	}
 }
 
+func TestAllReturnsEveryInjectAsCopy(t *testing.T) {
+	c, _ := Load(write(t, valid))
+	all := c.All()
+	if len(all) != 2 || all[0].ID != "a" || all[1].ID != "b" {
+		t.Fatalf("All = %v", all)
+	}
+	all[0].ID = "mutated"
+	if got, _ := c.Get("a"); got == nil || got.ID != "a" {
+		t.Error("All leaked internal slice")
+	}
+}
+
 func TestGetUnknownInjectError(t *testing.T) {
 	c, _ := Load(write(t, valid))
 	if _, err := c.Get("nope"); err == nil {

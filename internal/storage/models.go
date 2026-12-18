@@ -110,3 +110,24 @@ type Approval struct {
 	Reason      *string
 	ExpiresAt   time.Time
 }
+
+// InjectStat summarizes the campaign history of one inject, for planning.
+type InjectStat struct {
+	InjectID    string
+	Active      int        // campaigns currently planned or running
+	LastRun     *time.Time // latest completed campaign that produced a verdict
+	LastVerdict *string    // verdict of that campaign
+	OpenGaps    int        // unresolved gaps from this inject's campaigns
+}
+
+// PlanItem is a manually enqueued campaign suggestion.
+type PlanItem struct {
+	ID          uuid.UUID
+	InjectID    string
+	Priority    int // 1 (low) .. 10 (high)
+	Reason      string
+	RequestedBy string
+	Status      string // pending|consumed|cancelled
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
