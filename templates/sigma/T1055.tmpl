@@ -1,0 +1,25 @@
+{{/* T1055 - Process Injection: remote thread creation into sensitive processes. */}}
+{{define "logsource" -}}
+logsource:
+    category: create_remote_thread
+    product: windows
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection:
+        TargetImage|endswith:
+            - '\explorer.exe'
+            - '\winlogon.exe'
+            - '\lsass.exe'
+            - '\svchost.exe'
+    filter_main_system:
+        SourceImage|startswith: 'C:\Windows\System32\'
+    condition: selection and not filter_main_system
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Security, accessibility and monitoring software that legitimately creates remote threads
+{{- end}}
+
+{{define "level"}}high{{end}}

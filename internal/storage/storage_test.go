@@ -196,6 +196,44 @@ func TestVerdictGapSigmaFlow(t *testing.T) {
 	}
 }
 
+func TestFindOpenSigmaRuleAndLinkGap(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	if _, err := s.FindOpenSigmaRule(ctx, "T1059.001"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty = %v, want ErrNotFound", err)
+	}
+	rejected := &SigmaRule{TechniqueID: "T1059.001", Title: "old", SigmaYAML: "x", Status: "rejected"}
+	_ = s.InsertSigmaRule(ctx, rejected)
+	if _, err := s.FindOpenSigmaRule(ctx, "T1059.001"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("rejected rule must not count as open: %v", err)
+	}
+	open := &SigmaRule{TechniqueID: "T1059.001", Title: "new", SigmaYAML: "y"}
+	_ = s.InsertSigmaRule(ctx, open)
+	got, err := s.FindOpenSigmaRule(ctx, "T1059.001")
+	if err != nil || got.ID != open.ID {
+		t.Errorf("got %+v, %v", got, err)
+	}
+	if _, err := s.FindOpenSigmaRule(ctx, "T9999"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("other technique matched: %v", err)
+	}
+
+	c := newCampaign(t, s)
+	v := &Verdict{CampaignID: c.ID, TechniqueID: c.TechniqueID, InjectID: c.InjectID, TargetHost: c.TargetHost,
+		T0: time.Now(), TQueried: time.Now(), Verdict: "miss", SIEMQuery: "q"}
+	_ = s.InsertVerdict(ctx, v)
+	g := &Gap{CampaignID: c.ID, VerdictID: v.ID, TechniqueID: c.TechniqueID, GapType: "rule_gap", Description: "d"}
+	_ = s.InsertGap(ctx, g)
+	if err := s.LinkGapToSigmaRule(ctx, g.ID, open.ID); err != nil {
+		t.Fatal(err)
+	}
+	gaps, _ := s.ListGapsByCampaign(ctx, c.ID)
+	if gaps[0].SigmaRuleID == nil || *gaps[0].SigmaRuleID != open.ID {
+		t.Errorf("gap not linked: %+v", gaps[0])
+	}
+	if err := s.LinkGapToSigmaRule(ctx, uuid.New(), open.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown gap = %v, want ErrNotFound", err)
+	}
+}
+
 func TestUsers(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
 	u := &User{Username: "admin", PasswordHash: "$2a$hash", Role: "admin"}

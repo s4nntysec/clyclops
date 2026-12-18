@@ -1,0 +1,15 @@
+title: {{yq .Title}}
+id: {{yq .SigmaID}}
+status: experimental
+description: {{yq .Description}}
+author: {{yq .Author}}
+date: {{yq .Date}}
+tags:
+{{- range .Tags}}
+    - {{yq .}}
+{{- end}}
+{{template "logsource" .}}
+{{template "detection" .}}
+falsepositives:
+{{template "falsepositives" .}}
+level: {{template "level" .}}

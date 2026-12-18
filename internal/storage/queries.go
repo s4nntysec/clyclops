@@ -242,6 +242,28 @@ func (s *Store) UpdateSigmaRuleStatus(ctx context.Context, id uuid.UUID, status 
 	return nil
 }
 
+// FindOpenSigmaRule returns the most recent rule for techniqueID that is not
+// rejected (draft, pending_review, approved or promoted), or ErrNotFound. It
+// lets the writer reuse an existing candidate instead of creating duplicates.
+func (s *Store) FindOpenSigmaRule(ctx context.Context, techniqueID string) (*SigmaRule, error) {
+	r, err := scanSigma(s.pool.QueryRow(ctx, `SELECT `+sigmaCols+` FROM sigma_rules
+		WHERE technique_id=$1 AND status <> 'rejected'
+		ORDER BY created_at DESC, id LIMIT 1`, techniqueID))
+	return r, mapErr("storage.FindOpenSigmaRule", err)
+}
+
+// LinkGapToSigmaRule points a gap at the rule generated for it.
+func (s *Store) LinkGapToSigmaRule(ctx context.Context, gapID, ruleID uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE gaps SET sigma_rule_id=$2 WHERE id=$1`, gapID, ruleID)
+	if err != nil {
+		return mapErr("storage.LinkGapToSigmaRule", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("storage.LinkGapToSigmaRule: %w", ErrNotFound)
+	}
+	return nil
+}
+
 // -------------------------------------------------------------------- users
 
 // InsertUser stores u and fills ID and CreatedAt. Returns ErrDuplicate if the

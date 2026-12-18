@@ -1,0 +1,25 @@
+{{/* T1059 - Command and Scripting Interpreter: PowerShell with an encoded command. */}}
+{{define "logsource" -}}
+logsource:
+    category: process_creation
+    product: windows
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection_img:
+        Image|endswith:
+            - '\powershell.exe'
+            - '\pwsh.exe'
+    selection_cli:
+        CommandLine|contains:
+            - '-enc'
+            - '-EncodedCommand'
+    condition: selection_img and selection_cli
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Administrative scripts and software deployment tools that pass encoded commands
+{{- end}}
+
+{{define "level"}}medium{{end}}
