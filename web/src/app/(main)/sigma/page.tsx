@@ -3,6 +3,7 @@ import Link from 'next/link'
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Badge, ErrorBox, Loading, PageHeader } from '@/components/ui'
 import { SIGMA_TONE } from '@/lib/tones'
 import { dt } from '@/lib/format'
@@ -19,10 +20,10 @@ export default function SigmaList() {
         <option value="">All</option>{Object.keys(SIGMA_TONE).map((s) => <option key={s}>{s}</option>)}</select>
       <ErrorBox error={q.error} />
       {q.isLoading ? <Loading /> : (
-        <table><thead><tr><th>Title</th><th>Technique</th><th>Status</th><th>Reviewed by</th><th>Created</th></tr></thead>
-          <tbody>{q.data?.items.map((r) => (
-            <tr key={r.id}><td><Link href={`/sigma/detail/?id=${r.id}`}>{r.title}</Link></td><td>{r.technique_id}</td>
-              <td><Badge tone={SIGMA_TONE[r.status]}>{r.status}</Badge></td><td>{r.reviewed_by ?? '—'}</td><td>{dt(r.created_at)}</td></tr>))}</tbody></table>)}
+        <Table><TableHeader><TableRow><TableHead>Title</TableHead><TableHead>Technique</TableHead><TableHead>Status</TableHead><TableHead>Reviewed by</TableHead><TableHead>Created</TableHead></TableRow></TableHeader>
+          <TableBody>{q.data?.items.map((r) => (
+            <TableRow key={r.id}><TableCell><Link href={`/sigma/detail/?id=${r.id}`}>{r.title}</Link></TableCell><TableCell>{r.technique_id}</TableCell>
+              <TableCell><Badge tone={SIGMA_TONE[r.status]}>{r.status}</Badge></TableCell><TableCell>{r.reviewed_by ?? '—'}</TableCell><TableCell>{dt(r.created_at)}</TableCell></TableRow>))}</TableBody></Table>)}
     </div>
   )
 }

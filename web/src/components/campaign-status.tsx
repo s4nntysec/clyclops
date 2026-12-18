@@ -9,7 +9,7 @@ const STATUS_TONE: Record<CampaignStatus, Tone> = { planned: 'gray', running: 'b
 
 export function VerdictBadge({ verdict }: { verdict: Verdict | null | undefined }) {
   const t = useT()
-  return verdict ? <Badge tone={VERDICT_TONE[verdict]}>{t(`verdict.${verdict}`)}</Badge> : <span className="text-slate-600">—</span>
+  return verdict ? <Badge tone={VERDICT_TONE[verdict]}>{t(`verdict.${verdict}`)}</Badge> : <span className="text-muted-foreground">—</span>
 }
 
 export function StatusBadge({ status }: { status: CampaignStatus }) {
@@ -18,8 +18,8 @@ export function StatusBadge({ status }: { status: CampaignStatus }) {
 }
 
 const DOT: Record<Step['state'], string> = {
-  done: 'bg-emerald-500 border-emerald-500', active: 'bg-sky-500 border-sky-500 animate-pulse',
-  pending: 'border-slate-600', failed: 'bg-red-500 border-red-500', skipped: 'border-slate-700 opacity-50',
+  done: 'bg-success border-success', active: 'bg-accent border-accent animate-pulse',
+  pending: 'border-muted-foreground/50', failed: 'bg-destructive border-destructive', skipped: 'border-border opacity-50',
 }
 
 export function Timeline({ steps }: { steps: Step[] }) {
@@ -29,10 +29,10 @@ export function Timeline({ steps }: { steps: Step[] }) {
       {steps.map((s, i) => (
         <li key={s.key} className="flex items-center gap-2">
           <span className={`h-3 w-3 rounded-full border-2 ${DOT[s.state]}`} aria-hidden />
-          <span className={`text-xs ${s.state === 'pending' || s.state === 'skipped' ? 'text-slate-500' : 'text-slate-200'}`}>
+          <span className={`text-xs ${s.state === 'pending' || s.state === 'skipped' ? 'text-muted-foreground' : 'text-foreground'}`}>
             {t(`step.${s.key}`)}<span className="sr-only"> ({s.state})</span>
           </span>
-          {i < steps.length - 1 && <span className="h-px w-6 bg-slate-700" aria-hidden />}
+          {i < steps.length - 1 && <span className="h-px w-6 bg-border" aria-hidden />}
         </li>
       ))}
     </ol>

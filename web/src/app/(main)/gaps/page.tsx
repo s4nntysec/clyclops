@@ -1,6 +1,7 @@
 'use client'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Card, ErrorBox, Loading, PageHeader } from '@/components/ui'
 import { GapBreakdown } from '@/components/gap-breakdown'
 import { dt } from '@/lib/format'
@@ -17,10 +18,10 @@ export default function Gaps() {
       <Card title="Open gaps by type">{sum.isLoading ? <Loading /> : <GapBreakdown counts={sum.data?.open_gaps ?? {}} />}</Card>
       <Card title="Techniques without proven coverage">
         {gaps.isLoading ? <Loading /> : (
-          <table><thead><tr><th>Technique</th><th>Tactic</th><th>Why</th><th>Last tested</th></tr></thead>
-            <tbody>{gaps.data?.items.map((g) => (
-              <tr key={g.technique_id}><td className="font-mono">{g.technique_id}<div className="font-sans text-xs text-slate-500">{g.technique_name}</div></td>
-                <td>{g.tactic}</td><td>{g.reason}</td><td>{dt(g.last_tested)}</td></tr>))}</tbody></table>)}
+          <Table><TableHeader><TableRow><TableHead>Technique</TableHead><TableHead>Tactic</TableHead><TableHead>Why</TableHead><TableHead>Last tested</TableHead></TableRow></TableHeader>
+            <TableBody>{gaps.data?.items.map((g) => (
+              <TableRow key={g.technique_id}><TableCell className="font-mono">{g.technique_id}<div className="font-sans text-xs text-muted-foreground">{g.technique_name}</div></TableCell>
+                <TableCell>{g.tactic}</TableCell><TableCell>{g.reason}</TableCell><TableCell>{dt(g.last_tested)}</TableCell></TableRow>))}</TableBody></Table>)}
       </Card>
     </div>
   )

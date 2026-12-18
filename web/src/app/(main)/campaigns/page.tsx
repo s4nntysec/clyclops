@@ -4,6 +4,8 @@ import { Suspense, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
+import { Input } from '@/components/ui/input'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Button, ErrorBox, Loading, PageHeader } from '@/components/ui'
 import { StatusBadge, VerdictBadge } from '@/components/campaign-status'
 import { dt } from '@/lib/format'
@@ -32,21 +34,21 @@ function Campaigns() {
       <div className="mb-3 flex gap-3">
         <select aria-label="status" value={status} onChange={(e) => { setStatus(e.target.value); setOffset(0) }}>
           <option value="">All statuses</option>{STATUSES.map((s) => <option key={s}>{s}</option>)}</select>
-        <input aria-label="technique" placeholder="T1059.001" value={tech} onChange={(e) => { setTech(e.target.value.trim()); setOffset(0) }} />
+        <Input aria-label="technique" placeholder="T1059.001" value={tech} onChange={(e) => { setTech(e.target.value.trim()); setOffset(0) }} />
         {!validTech && <span className="self-center text-xs text-red-400">Use the form T1059 or T1059.001</span>}
       </div>
       <ErrorBox error={q.error ?? abort.error} />
       {q.isLoading ? <Loading /> : (
         <>
-          <table><thead><tr><th>Technique</th><th>Inject</th><th>Host</th><th>Mode</th><th>Status</th><th>Verdict</th><th>By</th><th>Created</th><th /></tr></thead>
-            <tbody>{q.data?.items.map((c) => (
-              <tr key={c.id}>
-                <td><Link href={`/campaigns/detail/?id=${c.id}`}>{c.technique_id}</Link></td><td>{c.inject_id}</td><td>{c.target_host}</td><td>{c.mode}</td>
-                <td><StatusBadge status={c.status} /></td><td><VerdictBadge verdict={c.verdict} /></td><td>{c.initiated_by}</td><td>{dt(c.created_at)}</td>
-                <td>{(c.status === 'running' || c.status === 'planned') && (
-                  <Button variant="danger" disabled={abort.isPending} onClick={() => confirm(`Abort campaign on ${c.target_host}? A simulation already started in OpenAEV cannot be recalled.`) && abort.mutate(c.id)}>Abort</Button>)}</td>
-              </tr>))}</tbody></table>
-          <div className="mt-3 flex items-center justify-between text-sm text-slate-400">
+          <Table><TableHeader><TableRow><TableHead>Technique</TableHead><TableHead>Inject</TableHead><TableHead>Host</TableHead><TableHead>Mode</TableHead><TableHead>Status</TableHead><TableHead>Verdict</TableHead><TableHead>By</TableHead><TableHead>Created</TableHead><TableHead /></TableRow></TableHeader>
+            <TableBody>{q.data?.items.map((c) => (
+              <TableRow key={c.id}>
+                <TableCell><Link href={`/campaigns/detail/?id=${c.id}`}>{c.technique_id}</Link></TableCell><TableCell>{c.inject_id}</TableCell><TableCell>{c.target_host}</TableCell><TableCell>{c.mode}</TableCell>
+                <TableCell><StatusBadge status={c.status} /></TableCell><TableCell><VerdictBadge verdict={c.verdict} /></TableCell><TableCell>{c.initiated_by}</TableCell><TableCell>{dt(c.created_at)}</TableCell>
+                <TableCell>{(c.status === 'running' || c.status === 'planned') && (
+                  <Button variant="danger" disabled={abort.isPending} onClick={() => confirm(`Abort campaign on ${c.target_host}? A simulation already started in OpenAEV cannot be recalled.`) && abort.mutate(c.id)}>Abort</Button>)}</TableCell>
+              </TableRow>))}</TableBody></Table>
+          <div className="mt-3 flex items-center justify-between text-sm text-muted-foreground">
             <span>{q.data?.total ?? 0} total</span>
             <span className="flex gap-2"><Button variant="ghost" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))}>Previous</Button>
               <Button variant="ghost" disabled={offset + PAGE >= (q.data?.total ?? 0)} onClick={() => setOffset(offset + PAGE)}>Next</Button></span>

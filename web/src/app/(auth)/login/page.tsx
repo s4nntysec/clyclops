@@ -1,8 +1,13 @@
 'use client'
 import { useState } from 'react'
 import { useRouter } from 'next/navigation'
+import { Eye, Loader2 } from 'lucide-react'
 import { api } from '@/lib/api'
-import { Button, ErrorBox } from '@/components/ui'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { ErrorBox } from '@/components/ui'
 import { useT } from '@/components/providers'
 
 export default function LoginPage() {
@@ -25,16 +30,25 @@ export default function LoginPage() {
 
   return (
     <main className="flex min-h-screen items-center justify-center p-4">
-      <form onSubmit={submit} className="w-full max-w-sm space-y-4 rounded-lg border border-slate-800 bg-slate-900 p-6">
-        <h1 className="text-2xl font-semibold">CyclOps</h1>
-        <p className="text-sm text-slate-400">Detection validation platform</p>
-        <div className="space-y-1"><label htmlFor="u">{t('auth.username')}</label>
-          <input id="u" className="w-full" autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} required maxLength={128} /></div>
-        <div className="space-y-1"><label htmlFor="p">{t('auth.password')}</label>
-          <input id="p" type="password" className="w-full" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required maxLength={72} /></div>
-        <ErrorBox error={error} />
-        <Button type="submit" disabled={busy} className="w-full">{t('auth.login')}</Button>
-      </form>
+      <Card className="w-full max-w-sm border-border/70 bg-card/80 shadow-2xl shadow-primary/10 backdrop-blur">
+        <CardHeader className="items-center space-y-3 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-gradient-to-br from-primary to-accent shadow-lg shadow-primary/40">
+            <Eye className="h-6 w-6 text-white" aria-hidden />
+          </div>
+          <CardTitle className="text-2xl tracking-tight">CyclOps</CardTitle>
+          <CardDescription>Detection validation platform</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={submit} className="space-y-4">
+            <div className="space-y-1.5"><Label htmlFor="u">{t('auth.username')}</Label>
+              <Input id="u" autoComplete="username" value={username} onChange={(e) => setUsername(e.target.value)} required maxLength={128} /></div>
+            <div className="space-y-1.5"><Label htmlFor="p">{t('auth.password')}</Label>
+              <Input id="p" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required maxLength={72} /></div>
+            <ErrorBox error={error} />
+            <Button type="submit" disabled={busy} className="w-full">{busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{t('auth.login')}</Button>
+          </form>
+        </CardContent>
+      </Card>
     </main>
   )
 }

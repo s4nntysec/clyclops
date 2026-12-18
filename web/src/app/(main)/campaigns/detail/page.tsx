@@ -43,18 +43,18 @@ function Detail() {
           <dl className="grid grid-cols-2 gap-2 text-sm">
             {[['Inject', c.inject_id], ['Mode', c.mode], ['Initiated by', c.initiated_by], ['Authorized by', c.authorized_by ?? '—'],
               ['T0', dt(c.t0)], ['Expected end', dt(c.t_expected_end)], ['Created', dt(c.created_at)], ['MTTD', seconds(mttd)]].map(([k, val]) => (
-              <div key={k}><dt className="text-xs text-slate-500">{k}</dt><dd>{val}</dd></div>))}
+              <div key={k}><dt className="text-xs text-muted-foreground">{k}</dt><dd>{val}</dd></div>))}
           </dl>
         </Card>
         <Card title="SIEM result">{verdict ? (
-          <dl className="space-y-1 text-sm"><div><dt className="text-xs text-slate-500">Verdict</dt><dd>{t(`verdict.${verdict.verdict}`)}</dd></div>
-            <div><dt className="text-xs text-slate-500">Matching events</dt><dd>{verdict.events_found}</dd></div>
-            <div><dt className="text-xs text-slate-500">Queried at</dt><dd>{dt(verdict.t_queried)}</dd></div></dl>
-        ) : <p className="text-sm text-slate-500">No verdict yet.</p>}</Card>
+          <dl className="space-y-1 text-sm"><div><dt className="text-xs text-muted-foreground">Verdict</dt><dd>{t(`verdict.${verdict.verdict}`)}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">Matching events</dt><dd>{verdict.events_found}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">Queried at</dt><dd>{dt(verdict.t_queried)}</dd></div></dl>
+        ) : <p className="text-sm text-muted-foreground">No verdict yet.</p>}</Card>
       </div>
-      <Card title="Gaps">{gaps.length === 0 ? <p className="text-sm text-slate-500">None.</p> : (
-        <ul className="space-y-2 text-sm">{gaps.map((g) => <li key={g.id}><Badge tone="red">{t(`gap.${g.gap_type}`)}</Badge> <span className="text-slate-400">{g.description}</span></li>)}</ul>)}</Card>
-      <Card title="Sigma drafts">{sigma_rules.length === 0 ? <p className="text-sm text-slate-500">None.</p> : (
+      <Card title="Gaps">{gaps.length === 0 ? <p className="text-sm text-muted-foreground">None.</p> : (
+        <ul className="space-y-2 text-sm">{gaps.map((g) => <li key={g.id}><Badge tone="red">{t(`gap.${g.gap_type}`)}</Badge> <span className="text-muted-foreground">{g.description}</span></li>)}</ul>)}</Card>
+      <Card title="Sigma drafts">{sigma_rules.length === 0 ? <p className="text-sm text-muted-foreground">None.</p> : (
         <ul className="space-y-2 text-sm">{sigma_rules.map((r) => <li key={r.id}><Link href={`/sigma/detail/?id=${r.id}`}>{r.title}</Link> <Badge>{r.status}</Badge></li>)}</ul>)}</Card>
     </div>
   )

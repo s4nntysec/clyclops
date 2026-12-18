@@ -1,19 +1,18 @@
 'use client'
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
-import { createContext, useContext, useEffect } from 'react'
+import { useEffect } from 'react'
+import { Activity, ClipboardCheck, Eye, FileCode2, Grid3x3, LayoutDashboard, LogOut, ScrollText, Settings, ShieldAlert } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, APIError } from '@/lib/api'
-import type { User } from '@/lib/types'
+import { UserCtx } from '@/lib/user'
 import { useLang, useT } from '@/components/providers'
 import { Loading } from '@/components/ui'
 
-const UserCtx = createContext<User | null>(null)
-export const useUser = () => useContext(UserCtx)
-
 const NAV = [
-  ['dashboard', '/dashboard/'], ['campaigns', '/campaigns/'], ['techniques', '/techniques/'], ['gaps', '/gaps/'],
-  ['sigma', '/sigma/'], ['approvals', '/approvals/'], ['audit', '/audit/'], ['settings', '/settings/'],
+  ['dashboard', '/dashboard/', LayoutDashboard], ['campaigns', '/campaigns/', Activity], ['techniques', '/techniques/', Grid3x3],
+  ['gaps', '/gaps/', ShieldAlert], ['sigma', '/sigma/', FileCode2], ['approvals', '/approvals/', ClipboardCheck],
+  ['audit', '/audit/', ScrollText], ['settings', '/settings/', Settings],
 ] as const
 
 export default function MainLayout({ children }: { children: React.ReactNode }) {
@@ -42,28 +41,35 @@ export default function MainLayout({ children }: { children: React.ReactNode }) 
   return (
     <UserCtx.Provider value={user}>
       <div className="flex min-h-screen">
-        <aside className="w-52 shrink-0 border-r border-slate-800 bg-slate-900/50 p-3">
-          <div className="mb-4 px-2 text-lg font-semibold">CyclOps</div>
-          <nav className="space-y-1" aria-label="main">
-            {NAV.filter(([k]) => k !== 'settings' || user.role === 'admin').map(([k, href]) => (
-              <Link key={k} href={href}
-                className={`flex items-center justify-between rounded px-2 py-1.5 text-sm ${path.startsWith(href.slice(0, -1)) ? 'bg-slate-800 text-white' : 'text-slate-300 hover:bg-slate-800/60'}`}>
-                {t(`nav.${k}`)}
-                {k === 'approvals' && count > 0 && <span className="rounded-full bg-amber-600 px-1.5 text-xs text-white" aria-label={`${count} pending`}>{count}</span>}
-              </Link>
-            ))}
+        <aside className="sticky top-0 flex h-screen w-60 shrink-0 flex-col border-r border-border bg-card/70 p-3 backdrop-blur">
+          <div className="mb-6 flex items-center gap-2.5 px-2 pt-1">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-primary to-accent shadow shadow-primary/40"><Eye className="h-4 w-4 text-white" aria-hidden /></div>
+            <span className="text-lg font-semibold tracking-tight">CyclOps</span>
+          </div>
+          <nav className="flex-1 space-y-1" aria-label="main">
+            {NAV.filter(([k]) => k !== 'settings' || user.role === 'admin').map(([k, href, Icon]) => {
+              const active = path.startsWith(href.slice(0, -1))
+              return (
+                <Link key={k} href={href}
+                  className={`flex items-center gap-3 rounded-md px-3 py-2 text-sm no-underline transition-colors ${active ? 'bg-primary/20 text-foreground ring-1 ring-primary/40' : 'text-muted-foreground hover:bg-muted hover:text-foreground'}`}>
+                  <Icon className={`h-4 w-4 ${active ? 'text-accent' : ''}`} aria-hidden />
+                  <span className="flex-1">{t(`nav.${k}`)}</span>
+                  {k === 'approvals' && count > 0 && <span className="rounded-full bg-warning px-1.5 text-xs font-semibold text-black" aria-label={`${count} pending`}>{count}</span>}
+                </Link>
+              )
+            })}
           </nav>
+          <div className="space-y-2 border-t border-border pt-3 text-sm">
+            <div className="px-2"><div className="font-medium">{user.username}</div><div className="text-xs capitalize text-muted-foreground">{user.role}</div></div>
+            <div className="flex items-center gap-2 px-1">
+              <select aria-label="language" className="h-8 flex-1 px-2 text-xs" value={lang} onChange={(e) => setLang(e.target.value as 'en' | 'pt-BR')}>
+                <option value="en">English</option><option value="pt-BR">Português</option>
+              </select>
+              <button onClick={logout} title={t('auth.logout')} aria-label={t('auth.logout')} className="rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground"><LogOut className="h-4 w-4" /></button>
+            </div>
+          </div>
         </aside>
-        <div className="flex min-w-0 flex-1 flex-col">
-          <header className="flex items-center justify-end gap-4 border-b border-slate-800 px-6 py-2 text-sm">
-            <select aria-label="language" value={lang} onChange={(e) => setLang(e.target.value as 'en' | 'pt-BR')}>
-              <option value="en">EN</option><option value="pt-BR">PT</option>
-            </select>
-            <span className="text-slate-400">{user.username} <span className="text-slate-600">({user.role})</span></span>
-            <button onClick={logout} className="text-sky-400 hover:text-sky-300">{t('auth.logout')}</button>
-          </header>
-          <main className="flex-1 p-6">{children}</main>
-        </div>
+        <main className="min-w-0 flex-1 p-8">{children}</main>
       </div>
     </UserCtx.Provider>
   )
