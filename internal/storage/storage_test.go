@@ -106,6 +106,56 @@ func TestCampaignLifecycle(t *testing.T) {
 	}
 }
 
+func TestTransitionCampaignStatusIsAtomic(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	c := newCampaign(t, s)
+	t0 := time.Now().UTC().Truncate(time.Microsecond)
+	end := t0.Add(5 * time.Minute)
+	if err := s.TransitionCampaignStatus(ctx, c.ID, "planned", "running", CampaignUpdate{T0: &t0, TExpectedEnd: &end}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetCampaign(ctx, c.ID)
+	if got.Status != "running" || got.T0 == nil || !got.T0.Equal(t0) || !got.TExpectedEnd.Equal(end) {
+		t.Errorf("got %+v", got)
+	}
+	if err := s.TransitionCampaignStatus(ctx, c.ID, "planned", "running", CampaignUpdate{}); !errors.Is(err, ErrNotPending) {
+		t.Errorf("second claim = %v, want ErrNotPending", err)
+	}
+	if err := s.TransitionCampaignStatus(ctx, uuid.New(), "planned", "running", CampaignUpdate{}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown = %v, want ErrNotFound", err)
+	}
+
+	// Many concurrent claimers: exactly one wins.
+	c2 := newCampaign(t, s)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	wins := 0
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.TransitionCampaignStatus(ctx, c2.ID, "planned", "running", CampaignUpdate{}); err == nil {
+				mu.Lock()
+				wins++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if wins != 1 {
+		t.Errorf("%d claimers won, want exactly 1", wins)
+	}
+	v := "detected"
+	m := 42
+	if err := s.TransitionCampaignStatus(ctx, c.ID, "running", "completed", CampaignUpdate{Verdict: &v, MTTDSeconds: &m}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetCampaign(ctx, c.ID)
+	if got.Status != "completed" || *got.Verdict != "detected" || *got.MTTDSeconds != 42 || got.T0 == nil {
+		t.Errorf("t0 must survive later transitions: %+v", got)
+	}
+}
+
 func TestCampaignCheckConstraints(t *testing.T) {
 	s := newStore(t)
 	c := &Campaign{TechniqueID: "T1", InjectID: "i", TargetHost: "h", Status: "bogus", Mode: "execute", InitiatedBy: "a"}

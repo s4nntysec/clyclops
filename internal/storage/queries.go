@@ -100,6 +100,35 @@ func (s *Store) UpdateCampaignStatus(ctx context.Context, id uuid.UUID, status s
 	return nil
 }
 
+// TransitionCampaignStatus atomically moves a campaign from one status to
+// another and applies any non-nil fields of upd. It succeeds only if the
+// campaign is currently in status from: otherwise it returns ErrNotPending (or
+// ErrNotFound when the campaign does not exist). This is what guarantees a
+// campaign can be claimed, finished or aborted by exactly one caller.
+func (s *Store) TransitionCampaignStatus(ctx context.Context, id uuid.UUID, from, to string, upd CampaignUpdate) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE campaigns SET status=$3,
+			authorized_by   = COALESCE($4, authorized_by),
+			t0              = COALESCE($5, t0),
+			t_expected_end  = COALESCE($6, t_expected_end),
+			verdict         = COALESCE($7, verdict),
+			mttd_seconds    = COALESCE($8, mttd_seconds),
+			updated_at      = now()
+		WHERE id=$1 AND status=$2`,
+		id, from, to, upd.AuthorizedBy, upd.T0, upd.TExpectedEnd, upd.Verdict, upd.MTTDSeconds)
+	if err != nil {
+		return mapErr("storage.TransitionCampaignStatus", err)
+	}
+	if tag.RowsAffected() == 0 {
+		var cur string
+		if err := s.pool.QueryRow(ctx, `SELECT status FROM campaigns WHERE id=$1`, id).Scan(&cur); err != nil {
+			return mapErr("storage.TransitionCampaignStatus", err)
+		}
+		return fmt.Errorf("storage.TransitionCampaignStatus: %w (status is %q, want %q)", ErrNotPending, cur, from)
+	}
+	return nil
+}
+
 // ----------------------------------------------------------------- verdicts
 
 // InsertVerdict stores v and fills ID and CreatedAt.
