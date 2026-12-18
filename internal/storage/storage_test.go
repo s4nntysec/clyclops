@@ -312,6 +312,57 @@ func TestPlanQueue(t *testing.T) {
 	}
 }
 
+func TestScoreRowsAndOpenGaps(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	mk := func(inject, status string, verdict *string, mttd *int, at time.Time) *Campaign {
+		c := &Campaign{TechniqueID: "T1059.001", InjectID: inject, TargetHost: "h", Status: "planned",
+			Mode: "execute", InitiatedBy: "a", T0: &at}
+		if err := s.InsertCampaign(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpdateCampaignStatus(ctx, c.ID, status, CampaignUpdate{Verdict: verdict, MTTDSeconds: mttd}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	m1, m2 := 40, 90
+	mk("a", "completed", str("detected"), &m1, now.Add(-48*time.Hour))
+	last := mk("a", "completed", str("miss"), nil, now.Add(-24*time.Hour))
+	mk("b", "completed", str("detected"), &m2, now.Add(-time.Hour))
+	mk("b", "completed", nil, nil, now)                                   // no verdict: excluded
+	mk("b", "aborted", str("detected"), &m1, now)                         // aborted: excluded
+	mk("c", "completed", str("detected"), &m1, now.Add(-90*24*time.Hour)) // outside window
+
+	rows, err := s.ListScoreRows(ctx, now.Add(-7*24*time.Hour))
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	if rows[0].InjectID != "a" || rows[0].Verdict != "detected" || *rows[0].MTTDSeconds != 40 ||
+		rows[1].Verdict != "miss" || rows[1].MTTDSeconds != nil || rows[2].InjectID != "b" {
+		t.Errorf("rows not oldest-first / wrong: %+v", rows)
+	}
+
+	v := &Verdict{CampaignID: last.ID, TechniqueID: "T1059.001", InjectID: "a", TargetHost: "h",
+		T0: now, TQueried: now, Verdict: "miss", SIEMQuery: "q"}
+	_ = s.InsertVerdict(ctx, v)
+	for _, g := range []*Gap{
+		{GapType: "rule_gap"}, {GapType: "rule_gap"}, {GapType: "telemetry_gap"}, {GapType: "tuning_gap", Resolved: true},
+	} {
+		g.CampaignID, g.VerdictID, g.TechniqueID, g.Description = last.ID, v.ID, "T1059.001", "d"
+		if err := s.InsertGap(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counts, err := s.CountOpenGapsByType(ctx)
+	if err != nil || counts["rule_gap"] != 2 || counts["telemetry_gap"] != 1 {
+		t.Errorf("counts = %v, %v", counts, err)
+	}
+	if _, present := counts["tuning_gap"]; present {
+		t.Errorf("resolved gap counted: %v", counts)
+	}
+}
+
 func TestUsers(t *testing.T) {
 	s, ctx := newStore(t), context.Background()
 	u := &User{Username: "admin", PasswordHash: "$2a$hash", Role: "admin"}

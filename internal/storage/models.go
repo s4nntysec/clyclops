@@ -131,3 +131,12 @@ type PlanItem struct {
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 }
+
+// ScoreRow is one measured campaign, the raw input for scoreboard metrics.
+type ScoreRow struct {
+	InjectID    string
+	TechniqueID string
+	At          time.Time // t0, or created_at when t0 is unset
+	Verdict     string
+	MTTDSeconds *int
+}

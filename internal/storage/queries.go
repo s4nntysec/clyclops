@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -342,6 +343,55 @@ func (s *Store) UpdatePlanItemStatus(ctx context.Context, id uuid.UUID, status s
 		return fmt.Errorf("storage.UpdatePlanItemStatus: %w", ErrNotPending)
 	}
 	return nil
+}
+
+// -------------------------------------------------------------------- scoreboard
+
+// maxScoreRows bounds ListScoreRows so a huge history cannot exhaust memory.
+const maxScoreRows = 100000
+
+// ListScoreRows returns measured campaigns (completed, with a verdict) whose
+// reference time is at or after since, oldest first. Dry runs, aborted and
+// errored campaigns are excluded: they are not detection measurements.
+func (s *Store) ListScoreRows(ctx context.Context, since time.Time) ([]ScoreRow, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT inject_id, technique_id, COALESCE(t0, created_at) AS at, verdict, mttd_seconds
+		FROM campaigns
+		WHERE status='completed' AND verdict IS NOT NULL AND COALESCE(t0, created_at) >= $1
+		ORDER BY at, id LIMIT $2`, since, maxScoreRows)
+	if err != nil {
+		return nil, mapErr("storage.ListScoreRows", err)
+	}
+	defer rows.Close()
+	out := []ScoreRow{}
+	for rows.Next() {
+		var r ScoreRow
+		if err := rows.Scan(&r.InjectID, &r.TechniqueID, &r.At, &r.Verdict, &r.MTTDSeconds); err != nil {
+			return nil, mapErr("storage.ListScoreRows", err)
+		}
+		out = append(out, r)
+	}
+	return out, mapErr("storage.ListScoreRows", rows.Err())
+}
+
+// CountOpenGapsByType returns the number of unresolved gaps per gap type.
+// Types with no open gaps are absent from the map.
+func (s *Store) CountOpenGapsByType(ctx context.Context) (map[string]int, error) {
+	rows, err := s.pool.Query(ctx, `SELECT gap_type, count(*) FROM gaps WHERE NOT resolved GROUP BY gap_type`)
+	if err != nil {
+		return nil, mapErr("storage.CountOpenGapsByType", err)
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var k string
+		var n int
+		if err := rows.Scan(&k, &n); err != nil {
+			return nil, mapErr("storage.CountOpenGapsByType", err)
+		}
+		out[k] = n
+	}
+	return out, mapErr("storage.CountOpenGapsByType", rows.Err())
 }
 
 // -------------------------------------------------------------------- users
