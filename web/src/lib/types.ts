@@ -51,7 +51,7 @@ export interface Inject {
   id: string; technique_id: string; technique_name: string; tactic: string; description: string
   data_sources: string[]; expected_event_ids: string[]; detection_window_seconds: number
   blast_radius: 'low' | 'medium' | 'high'; approved: boolean; cost_estimate: string
-  source?: 'file' | 'custom'; created_by?: string; approved_by?: string; executable?: boolean
+  source?: 'file' | 'custom'; created_by?: string; approved_by?: string; executable?: boolean; platform?: string
 }
 export interface Contract { id: string; label: string; platforms: string[] | null; injector_type: string; executable: boolean }
 export interface Summary {

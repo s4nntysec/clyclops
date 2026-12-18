@@ -58,7 +58,10 @@ type Options struct {
 	CampaignTimeout time.Duration
 	// MaxMissions bounds missions running at once (default 2).
 	MaxMissions int
-	Now         func() time.Time
+	// HostPlatform (optional) tells the OS of the target ("windows", "linux"...).
+	// When it answers, only injects for that OS (or "any") are offered.
+	HostPlatform func(ctx context.Context, host string) (string, error)
+	Now          func() time.Time
 }
 
 // StartRequest asks for a mission.

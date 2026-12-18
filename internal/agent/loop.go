@@ -26,11 +26,14 @@ func (u usage) m() map[string]any {
 
 // eligible computes the only injects the planner may pick: approved, within the
 // mission's blast ceiling (and never high), under the repeat cap.
-func (m *Manager) eligible(b Budget, runs map[string]int, last map[string]string) []Candidate {
+func (m *Manager) eligible(b Budget, platform string, runs map[string]int, last map[string]string) []Candidate {
 	ceil := blastRank[b.MaxBlast]
 	var out []Candidate
 	for _, in := range m.cat.ListApproved() {
 		r := blastRank[strings.ToLower(in.BlastRadius)]
+		if p := strings.ToLower(in.Platform); platform != "" && p != "" && p != "any" && p != platform {
+			continue
+		}
 		if r == 0 || r > ceil || r >= blastRank["high"] || runs[in.ID] >= b.MaxRepeats {
 			continue
 		}
@@ -62,6 +65,14 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 		}
 		m.audit(fctx, mis.ID, "mission_"+status, mis.InitiatedBy, map[string]any{"reason": reason, "usage": u.m()})
 	}
+	platform := ""
+	if m.opt.HostPlatform != nil {
+		if p, err := m.opt.HostPlatform(ctx, mis.TargetHost); err != nil {
+			slog.Warn("agent: could not determine host platform; offering every inject", "mission", mis.ID, "err", err)
+		} else {
+			platform = strings.ToLower(p)
+		}
+	}
 	deadline := start.Add(time.Duration(b.MaxDurationSecs) * time.Second)
 
 	for seq := 1; ; {
@@ -82,7 +93,7 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 			finish(StatusError, "too many consecutive failures")
 			return
 		}
-		cands := m.eligible(b, runs, last)
+		cands := m.eligible(b, platform, runs, last)
 		if len(cands) == 0 {
 			m.recordStop(ctx, mis, seq, "no eligible inject left within the budget")
 			finish(StatusCompleted, "no eligible inject left")

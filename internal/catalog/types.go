@@ -12,9 +12,11 @@ type InjectSpec struct {
 	ExpectedEventIDs       []string `yaml:"expected_event_ids"`
 	DetectionWindowSeconds int      `yaml:"detection_window_seconds"`
 	BlastRadius            string   `yaml:"blast_radius"`
-	Approved               bool     `yaml:"approved"`
-	CostEstimate           string   `yaml:"cost_estimate"`
-	SigmaTemplate          string   `yaml:"sigma_template"`
+	// Platform is windows, linux or any (default): the host OS the inject targets.
+	Platform      string `yaml:"platform,omitempty"`
+	Approved      bool   `yaml:"approved"`
+	CostEstimate  string `yaml:"cost_estimate"`
+	SigmaTemplate string `yaml:"sigma_template"`
 	// InjectorContractID is the OpenAEV injector contract executed for this
 	// inject (environment-specific; may be set in a local catalog override).
 	InjectorContractID string         `yaml:"injector_contract_id,omitempty"`

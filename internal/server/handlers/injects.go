@@ -37,6 +37,7 @@ type createInjectReq struct {
 	DetectionWindowSeconds int      `json:"detection_window_seconds"`
 	BlastRadius            string   `json:"blast_radius"`
 	InjectorContractID     string   `json:"injector_contract_id"`
+	Platform               string   `json:"platform"`
 }
 
 func (a *api) listContracts(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +58,7 @@ func (a *api) createInject(w http.ResponseWriter, r *http.Request) {
 	spec := catalog.InjectSpec{ID: req.ID, TechniqueID: req.TechniqueID, TechniqueName: req.TechniqueName, Tactic: req.Tactic,
 		Description: req.Description, DataSources: req.DataSources, ExpectedEventIDs: req.ExpectedEventIDs,
 		DetectionWindowSeconds: req.DetectionWindowSeconds, BlastRadius: req.BlastRadius, CostEstimate: "low",
-		SigmaTemplate: req.TechniqueID, InjectorContractID: req.InjectorContractID}
+		SigmaTemplate: req.TechniqueID, InjectorContractID: req.InjectorContractID, Platform: req.Platform}
 	if i := len(spec.SigmaTemplate); i > 5 { // template family is the base technique (T1059.001 -> T1059)
 		spec.SigmaTemplate = spec.SigmaTemplate[:5]
 	}
@@ -176,6 +177,6 @@ func specMap(s catalog.InjectSpec) map[string]any {
 		"ID": s.ID, "TechniqueID": s.TechniqueID, "TechniqueName": s.TechniqueName, "Tactic": s.Tactic,
 		"Description": s.Description, "DataSources": s.DataSources, "ExpectedEventIDs": s.ExpectedEventIDs,
 		"DetectionWindowSeconds": s.DetectionWindowSeconds, "BlastRadius": s.BlastRadius, "CostEstimate": s.CostEstimate,
-		"SigmaTemplate": s.SigmaTemplate, "InjectorContractID": s.InjectorContractID,
+		"SigmaTemplate": s.SigmaTemplate, "Platform": s.Platform, "InjectorContractID": s.InjectorContractID,
 	}
 }

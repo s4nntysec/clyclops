@@ -582,3 +582,34 @@ func TestNormalizeBudgetDefaults(t *testing.T) {
 		t.Errorf("%+v %v", b, err)
 	}
 }
+
+func TestPlatformFilterOffersOnlyInjectsForTheHostOS(t *testing.T) {
+	cat := fakeCat{
+		{ID: "w1", TechniqueID: "T1033", Tactic: "discovery", BlastRadius: "low", Approved: true, Platform: "windows"},
+		{ID: "l1", TechniqueID: "T1087", Tactic: "discovery", BlastRadius: "low", Approved: true, Platform: "linux"},
+		{ID: "a1", TechniqueID: "T1082", Tactic: "discovery", BlastRadius: "low", Approved: true, Platform: "any"},
+		{ID: "u1", TechniqueID: "T1057", Tactic: "discovery", BlastRadius: "low", Approved: true},
+	}
+	ids := func(pl *scripted) map[string]bool {
+		out := map[string]bool{}
+		for _, c := range pl.seen[0].Candidates {
+			out[c.ID] = true
+		}
+		return out
+	}
+	pl := &scripted{}
+	r := newRig(pl, cat, Options{HostPlatform: func(context.Context, string) (string, error) { return "Linux", nil }})
+	mis, _ := r.m.Start(context.Background(), req(nil))
+	final(t, r, mis.ID)
+	if got := ids(pl); got["w1"] || !got["l1"] || !got["a1"] || !got["u1"] {
+		t.Errorf("linux host candidates = %v", got)
+	}
+	// unknown platform (error) => no filtering, mission still runs
+	pl2 := &scripted{}
+	r2 := newRig(pl2, cat, Options{HostPlatform: func(context.Context, string) (string, error) { return "", errors.New("down") }})
+	mis2, _ := r2.m.Start(context.Background(), req(nil))
+	final(t, r2, mis2.ID)
+	if got := ids(pl2); len(got) != 4 {
+		t.Errorf("unfiltered candidates = %v", got)
+	}
+}

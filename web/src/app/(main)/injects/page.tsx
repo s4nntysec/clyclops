@@ -15,12 +15,12 @@ const TACTICS = ['initial_access', 'execution', 'persistence', 'privilege_escala
 
 function NewInject({ contracts, onDone }: { contracts: Contract[]; onDone: () => void }) {
   const [f, setF] = useState({ id: '', technique_id: '', technique_name: '', tactic: 'discovery', description: '', events: '',
-    window: 120, blast: 'low' as 'low' | 'medium', contract: '' })
+    window: 120, blast: 'low' as 'low' | 'medium', contract: '', platform: 'linux' })
   const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((p) => ({ ...p, [k]: v }))
   const create = useMutation({
     mutationFn: () => api.catalog.create({ id: f.id.trim(), technique_id: f.technique_id.trim(), technique_name: f.technique_name.trim(), tactic: f.tactic,
       description: f.description.trim(), expected_event_ids: f.events.split(',').map((x) => x.trim()).filter(Boolean),
-      detection_window_seconds: f.window, blast_radius: f.blast, injector_contract_id: f.contract }),
+      detection_window_seconds: f.window, blast_radius: f.blast, injector_contract_id: f.contract, platform: f.platform }),
     onSuccess: onDone,
   })
   const picked = contracts.find((c) => c.id === f.contract)
@@ -40,6 +40,8 @@ function NewInject({ contracts, onDone }: { contracts: Contract[]; onDone: () =>
         <div className="space-y-1 sm:col-span-2"><Label htmlFor="desc">Description</Label><Input id="desc" maxLength={500} value={f.description} onChange={(e) => set('description', e.target.value)} /></div>
         <div className="space-y-1"><Label htmlFor="ev">Expected SIEM events (comma separated)</Label><Input id="ev" required placeholder="4688, 1" value={f.events} onChange={(e) => set('events', e.target.value)} /></div>
         <div className="space-y-1"><Label htmlFor="win">Detection window (s)</Label><Input id="win" type="number" min={30} value={f.window} onChange={(e) => set('window', +e.target.value)} /></div>
+        <div className="space-y-1"><Label htmlFor="pf">Target OS</Label>
+          <select id="pf" className="w-full" value={f.platform} onChange={(e) => set('platform', e.target.value)}><option value="linux">linux</option><option value="windows">windows</option><option value="macos">macos</option><option value="any">any</option></select></div>
         <div className="space-y-1"><Label htmlFor="bl">Blast radius</Label>
           <select id="bl" className="w-full" value={f.blast} onChange={(e) => set('blast', e.target.value as 'low' | 'medium')}><option value="low">low</option><option value="medium">medium (needs approval to run)</option></select></div>
         <div className="sm:col-span-2 space-y-2">
@@ -69,12 +71,13 @@ export default function Injects() {
       {adding && (contracts.isLoading ? <Loading /> : contracts.error ? <ErrorBox error={contracts.error} /> : <NewInject contracts={contracts.data?.items ?? []} onDone={refresh} />)}
       <ErrorBox error={act.error ?? cat.error} />
       {cat.isLoading ? <Loading /> : (
-        <Table><TableHeader><TableRow><TableHead>Id</TableHead><TableHead>Technique</TableHead><TableHead>Tactic</TableHead><TableHead>Blast</TableHead><TableHead>Status</TableHead><TableHead>Runs on</TableHead><TableHead>Source</TableHead><TableHead /></TableRow></TableHeader>
+        <Table><TableHeader><TableRow><TableHead>Id</TableHead><TableHead>Technique</TableHead><TableHead>Tactic</TableHead><TableHead>Blast</TableHead><TableHead>Status</TableHead><TableHead>OS</TableHead><TableHead>Runs on</TableHead><TableHead>Source</TableHead><TableHead /></TableRow></TableHeader>
           <TableBody>{items.map((i) => (
             <TableRow key={i.id}>
               <TableCell>{i.id}</TableCell><TableCell>{i.technique_id} <span className="text-muted-foreground">{i.technique_name}</span></TableCell><TableCell>{i.tactic}</TableCell>
               <TableCell><Badge tone={i.blast_radius === 'low' ? 'green' : i.blast_radius === 'medium' ? 'yellow' : 'red'}>{i.blast_radius}</Badge></TableCell>
               <TableCell>{i.approved ? <Badge tone="green">approved{i.approved_by ? ` by ${i.approved_by}` : ''}</Badge> : <Badge tone="yellow">pending approval</Badge>}</TableCell>
+              <TableCell className="text-xs">{i.platform || 'any'}</TableCell>
               <TableCell className="text-xs">{i.executable ? 'ThreatOps contract' : 'not mapped'}</TableCell>
               <TableCell className="text-xs">{i.source === 'custom' ? `custom · ${i.created_by}` : 'catalog file'}</TableCell>
               <TableCell className="space-x-2 whitespace-nowrap">

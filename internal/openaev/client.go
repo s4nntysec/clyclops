@@ -166,6 +166,38 @@ func (c *Client) resolveAsset(ctx context.Context, host string) (string, error) 
 	return ids[0], nil
 }
 
+// HostPlatform returns the OS of the OpenAEV asset matching host, lower-cased
+// (windows|linux|macos|...), or "" if it cannot be told. Read-only.
+func (c *Client) HostPlatform(ctx context.Context, host string) (string, error) {
+	if c.baseErr != nil {
+		return "", c.baseErr
+	}
+	if err := c.checkScope(host, nil); err != nil {
+		return "", err
+	}
+	resp, err := c.read.R().SetContext(ctx).Get(pathEndpoints)
+	if err := checkResp("openaev.HostPlatform", resp, err); err != nil {
+		return "", err
+	}
+	var eps []map[string]any
+	if err := json.Unmarshal(resp.Body(), &eps); err != nil {
+		return "", fmt.Errorf("openaev.HostPlatform: decode: %w", err)
+	}
+	plat, n := "", 0
+	for _, e := range eps {
+		name, _ := e["asset_name"].(string)
+		hn, _ := e["endpoint_hostname"].(string)
+		if strings.EqualFold(name, host) || strings.EqualFold(hn, host) {
+			p, _ := e["endpoint_platform"].(string)
+			plat, n = strings.ToLower(p), n+1
+		}
+	}
+	if n != 1 {
+		return "", nil
+	}
+	return plat, nil
+}
+
 // FireInject runs injectID against targetHost.
 //
 // Order: validate -> scope check (no network) -> dry-run exit (no network) ->

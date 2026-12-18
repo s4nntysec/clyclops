@@ -127,12 +127,13 @@ type injectView struct {
 	CreatedBy              string   `json:"created_by,omitempty"`
 	ApprovedBy             string   `json:"approved_by,omitempty"`
 	// Executable: a ThreatOps contract is mapped (the contract id itself is not exposed).
-	Executable bool `json:"executable"`
+	Executable bool   `json:"executable"`
+	Platform   string `json:"platform"`
 }
 
 func toInject(s catalog.InjectSpec) injectView {
 	return injectView{s.ID, s.TechniqueID, s.TechniqueName, s.Tactic, s.Description, nz(s.DataSources), nz(s.ExpectedEventIDs),
-		s.DetectionWindowSeconds, s.BlastRadius, s.Approved, s.CostEstimate, s.Source, s.CreatedBy, s.ApprovedBy, s.InjectorContractID != ""}
+		s.DetectionWindowSeconds, s.BlastRadius, s.Approved, s.CostEstimate, s.Source, s.CreatedBy, s.ApprovedBy, s.InjectorContractID != "", s.Platform}
 }
 
 func nz(s []string) []string {

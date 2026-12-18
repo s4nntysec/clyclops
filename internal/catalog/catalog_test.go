@@ -269,3 +269,16 @@ func TestRestoreRemoveAndConcurrency(t *testing.T) {
 		t.Errorf("catalog invalid after edits: %v", p)
 	}
 }
+
+func TestPlatformValidation(t *testing.T) {
+	c := newCat(t)
+	in := validCustom()
+	in.Platform = "plan9"
+	if _, err := c.AddCustom(in, "alice"); !errors.Is(err, ErrInvalid) {
+		t.Errorf("bad platform accepted: %v", err)
+	}
+	in.Platform = "linux"
+	if _, err := c.AddCustom(in, "alice"); err != nil {
+		t.Errorf("linux rejected: %v", err)
+	}
+}

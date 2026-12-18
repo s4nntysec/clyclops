@@ -59,7 +59,7 @@ const contractID = "6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95"
 
 func injectBody(id, extra string) string {
 	return `{"id":"` + id + `","technique_id":"T1087.001","technique_name":"Local Account","tactic":"discovery","description":"Enumerate local accounts",` +
-		`"expected_event_ids":["execve"],"detection_window_seconds":120,"blast_radius":"low","injector_contract_id":"` + contractID + `"` + extra + `}`
+		`"expected_event_ids":["execve"],"detection_window_seconds":120,"blast_radius":"low","platform":"linux","injector_contract_id":"` + contractID + `"` + extra + `}`
 }
 
 func TestCreateInjectLifecycleAndFourEyes(t *testing.T) {

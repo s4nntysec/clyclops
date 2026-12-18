@@ -144,6 +144,11 @@ func validateOne(in InjectSpec) []string {
 	if !levels[in.CostEstimate] {
 		p = append(p, fmt.Sprintf("invalid cost_estimate %q", in.CostEstimate))
 	}
+	switch in.Platform {
+	case "", "any", "windows", "linux", "macos":
+	default:
+		p = append(p, fmt.Sprintf("invalid platform %q (windows|linux|macos|any)", in.Platform))
+	}
 	if in.DetectionWindowSeconds <= 0 {
 		p = append(p, "detection_window_seconds must be positive")
 	}

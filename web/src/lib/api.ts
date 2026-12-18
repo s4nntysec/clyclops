@@ -48,7 +48,7 @@ export interface CreateResult { campaign_id: string; status: string; approval_re
 
 export interface CreateInject {
   id: string; technique_id: string; technique_name: string; tactic: string; description: string
-  expected_event_ids: string[]; detection_window_seconds: number; blast_radius: 'low' | 'medium'; injector_contract_id: string
+  expected_event_ids: string[]; detection_window_seconds: number; blast_radius: 'low' | 'medium'; injector_contract_id: string; platform: string
 }
 export interface StartMission {
   goal: string; target_host: string; mode: 'execute' | 'measure'; dry_run: boolean; budget: Partial<MissionBudget>

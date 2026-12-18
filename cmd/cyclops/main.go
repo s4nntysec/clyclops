@@ -145,7 +145,7 @@ func run(ctx context.Context, cfgPath string) error {
 	} else if n > 0 {
 		log.Printf("cyclops: loaded %d custom inject(s)", n)
 	}
-	missions := agent.New(st, orch, cat, missionPlanner, audit, agent.Options{Scope: cfg.Scope})
+	missions := agent.New(st, orch, cat, missionPlanner, audit, agent.Options{Scope: cfg.Scope, HostPlatform: oaev.HostPlatform})
 	if n, err := missions.RecoverOrphans(ctx); err != nil {
 		log.Printf("cyclops: recover missions: %v", err)
 	} else if n > 0 {

@@ -390,3 +390,27 @@ func TestContractsListAndExists(t *testing.T) {
 		t.Error("bad url accepted")
 	}
 }
+
+func TestHostPlatform(t *testing.T) {
+	f, c := newFake(t, 0)
+	f.with(func() {
+		f.endpoints = []map[string]any{
+			{"asset_id": "A1", "asset_name": "canary-01", "endpoint_hostname": "canary-01", "endpoint_platform": "Linux"},
+			{"asset_id": "A2", "asset_name": "Canary-02", "endpoint_hostname": "x", "endpoint_platform": "Windows"},
+			{"asset_id": "A3", "asset_name": "Canary-02", "endpoint_hostname": "y", "endpoint_platform": "Linux"},
+		}
+	})
+	if p, err := c.HostPlatform(context.Background(), "canary-01"); err != nil || p != "linux" {
+		t.Errorf("p=%q err=%v", p, err)
+	}
+	if p, err := c.HostPlatform(context.Background(), "canary-02"); err != nil || p != "" {
+		t.Errorf("ambiguous host must be unknown: p=%q err=%v", p, err)
+	}
+	if _, err := c.HostPlatform(context.Background(), "dc01"); !errors.Is(err, ErrOutOfScope) {
+		t.Errorf("out of scope = %v", err)
+	}
+	bad := New(config.OpenAEVConfig{BaseURL: "ftp://x"}, testScope)
+	if _, err := bad.HostPlatform(context.Background(), "canary-01"); err == nil {
+		t.Error("bad url accepted")
+	}
+}
