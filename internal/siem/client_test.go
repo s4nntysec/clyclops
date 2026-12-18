@@ -72,7 +72,7 @@ func (f *fakeSIEM) handler() http.Handler {
 }
 
 func xmlEvents(total int, evs ...string) string {
-	return fmt.Sprintf(`<response><result totalCount="%d"><events>%s</events></result></response>`, total, strings.Join(evs, ""))
+	return fmt.Sprintf(`<response requestId="1"><result><error code="0"/><queryResult queryId="1" start="0" totalCount="%d"><events>%s</events></queryResult></result></response>`, total, strings.Join(evs, ""))
 }
 
 func xmlEvent(attrs map[string]string) string {
@@ -139,6 +139,7 @@ func TestQueryIDFormats(t *testing.T) {
 		"  Q-77  \n":      "Q-77",
 		`<response><result>555,99</result></response>`:  "555,99",
 		`<response><queryId>abc.1</queryId></response>`: "abc.1",
+		`<?xml version="1.0"?><response requestId="13140100" timestamp="1"><result><error code="0"/><expireTime>1797641712655</expireTime></result></response>`: "13140100,1797641712655",
 	} {
 		got, err := queryIDFrom([]byte(body))
 		if err != nil || got != want {
@@ -153,7 +154,8 @@ func TestQueryIDFormats(t *testing.T) {
 }
 
 func TestProgressParsing(t *testing.T) {
-	for in, want := range map[string]int{"0": 0, " 100 ": 100, "55%": 55, "<r>42</r>": 42} {
+	for in, want := range map[string]int{"0": 0, " 100 ": 100, "55%": 55, "<r>42</r>": 42,
+		`<response requestId="1"><result><error code="0"/><expireTime>9</expireTime><progress>49</progress></result></response>`: 49} {
 		if got, err := parseProgress([]byte(in)); err != nil || got != want {
 			t.Errorf("%q => %d, %v", in, got, err)
 		}

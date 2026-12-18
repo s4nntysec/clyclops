@@ -123,6 +123,7 @@ func New(cfg config.SIEMConfig, opts ...Option) *Client {
 		SetBaseURL(base).
 		SetTimeout(timeout).
 		SetBasicAuth(cfg.Username, cfg.Password).
+		SetHeader("Accept", "text/xml, application/xml, */*").
 		SetRedirectPolicy(resty.NoRedirectPolicy()).
 		SetRetryCount(o.retries).
 		SetRetryWaitTime(o.retryWait).
@@ -243,19 +244,24 @@ func buildQuery(host string, eventIDs []string, from, to time.Time, maxResults i
 // ---- response parsing ----
 
 type progressDoc struct {
-	Text string `xml:",chardata"`
+	Text   string `xml:",chardata"`
+	Result struct {
+		Progress string `xml:"progress"`
+	} `xml:"result"`
 }
 
 type eventsDoc struct {
 	XMLName xml.Name `xml:"response"`
 	Result  struct {
-		TotalCount string `xml:"totalCount,attr"`
-		Events     []struct {
-			Attrs []struct {
-				Name  string `xml:"name,attr"`
-				Value string `xml:",chardata"`
-			} `xml:"attributes>attribute"`
-		} `xml:"events>event"`
+		QueryResult struct {
+			TotalCount string `xml:"totalCount,attr"`
+			Events     []struct {
+				Attrs []struct {
+					Name  string `xml:"name,attr"`
+					Value string `xml:",chardata"`
+				} `xml:"attributes>attribute"`
+			} `xml:"events>event"`
+		} `xml:"queryResult"`
 	} `xml:"result"`
 }
 
@@ -264,23 +270,33 @@ type eventsDoc struct {
 func queryIDFrom(body []byte) (string, error) {
 	s := strings.TrimSpace(string(body))
 	if strings.HasPrefix(s, "<") {
-		dec := xml.NewDecoder(strings.NewReader(s))
-		for {
-			tok, err := dec.Token()
-			if err != nil {
-				break
-			}
-			if se, ok := tok.(xml.StartElement); ok && (se.Name.Local == "result" || se.Name.Local == "queryId") {
-				var txt string
-				if err := dec.DecodeElement(&txt, &se); err == nil {
-					s = strings.TrimSpace(txt)
-					break
-				}
+		// Real FortiSIEM: <response requestId="N"><result><error code="0"/>
+		// <expireTime>E</expireTime></result></response>; the query id is "N,E".
+		var d struct {
+			RequestID string `xml:"requestId,attr"`
+			Result    struct {
+				Text   string `xml:",chardata"`
+				Expire string `xml:"expireTime"`
+			} `xml:"result"`
+			QueryID string `xml:"queryId"`
+		}
+		if err := xml.Unmarshal([]byte(s), &d); err == nil {
+			switch {
+			case strings.TrimSpace(d.QueryID) != "":
+				s = strings.TrimSpace(d.QueryID)
+			case d.RequestID != "" && strings.TrimSpace(d.Result.Expire) != "":
+				s = d.RequestID + "," + strings.TrimSpace(d.Result.Expire)
+			default:
+				s = strings.TrimSpace(d.Result.Text)
 			}
 		}
 	}
 	if !queryIDRe.MatchString(s) {
-		return "", errors.New("unrecognised query id in response")
+		snip := s
+		if len(snip) > 120 {
+			snip = snip[:120] + "…"
+		}
+		return "", fmt.Errorf("unrecognised query id in response: %q", snip)
 	}
 	return s, nil
 }
@@ -291,6 +307,9 @@ func parseProgress(body []byte) (int, error) {
 		var d progressDoc
 		if err := xml.Unmarshal(body, &d); err == nil {
 			s = strings.TrimSpace(d.Text)
+			if p := strings.TrimSpace(d.Result.Progress); p != "" {
+				s = p
+			}
 		}
 	}
 	s = strings.TrimSuffix(s, "%")
@@ -355,10 +374,10 @@ func (c *Client) QueryEvents(ctx context.Context, host string, eventIDs []string
 		if err := xml.Unmarshal(page.Body(), &doc); err != nil {
 			return nil, fmt.Errorf("%s: decode events: %w", op, err)
 		}
-		if n, err := strconv.Atoi(doc.Result.TotalCount); err == nil && n > total {
+		if n, err := strconv.Atoi(doc.Result.QueryResult.TotalCount); err == nil && n > total {
 			total = n
 		}
-		for i, e := range doc.Result.Events {
+		for i, e := range doc.Result.QueryResult.Events {
 			attrs := make(map[string]string, len(e.Attrs))
 			for _, a := range e.Attrs {
 				attrs[a.Name] = strings.TrimSpace(a.Value)
@@ -369,7 +388,7 @@ func (c *Client) QueryEvents(ctx context.Context, host string, eventIDs []string
 			}
 			res.Events = append(res.Events, *ev)
 		}
-		if len(doc.Result.Events) < want {
+		if len(doc.Result.QueryResult.Events) < want {
 			break
 		}
 	}
