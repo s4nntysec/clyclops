@@ -88,7 +88,15 @@ func run(ctx context.Context, cfgPath string) error {
 		}
 		return spec.InjectorContractID, true
 	}))
-	gate := approval.New(st, audit, approval.Options{})
+	// CYCLOPS_APPROVAL_REQUIRE_FOR=low,medium,high makes every real execution wait
+	// for a human (recommended until a new environment is validated). "high" is always required.
+	var requireFor []string
+	for _, r := range strings.Split(env("CYCLOPS_APPROVAL_REQUIRE_FOR", ""), ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			requireFor = append(requireFor, r)
+		}
+	}
+	gate := approval.New(st, audit, approval.Options{Policy: approval.Policy{RequireFor: requireFor}})
 	corr := correlator.New(siemClient, st, audit, correlator.Options{IngestionGrace: 30 * time.Second, MaxResults: cfg.Scope.MaxEventsPerCampaign})
 	gaps := gapanalyzer.New(siemClient, st, audit)
 	writer, err := sigmawriter.New(env("CYCLOPS_TEMPLATES_DIR", "templates/sigma"), st, audit, sigmawriter.Options{})

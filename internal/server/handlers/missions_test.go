@@ -132,3 +132,54 @@ func TestMissionsReadAndAbort(t *testing.T) {
 	want(t, r.do("op", "DELETE", "/api/v1/missions/"+m.ID.String(), ""), 500)
 	want(t, r.do("op", "DELETE", "/api/v1/missions/bad", ""), 400)
 }
+
+func TestMissionGraphLinksStepVerdictGapAndSigmaWithSanitisedEvidence(t *testing.T) {
+	r := newRig(t)
+	m := &storage.Mission{ID: uuid.New(), Goal: "g", TargetHost: "canary-01", Mode: "execute", Planner: "heuristic", Status: "completed"}
+	r.miss.m[m.ID] = m
+	inj, out := "psh", "partial"
+	cid := r.camp.ID
+	r.miss.steps = []storage.MissionStep{
+		{Seq: 1, Action: "run", InjectID: &inj, Outcome: &out, CampaignID: &cid, Rationale: "first"},
+		{Seq: 2, Action: "run", InjectID: &inj},
+		{Seq: 3, Action: "stop", Rationale: "done"},
+	}
+	var evs []any
+	for i := 0; i < 15; i++ {
+		evs = append(evs, map[string]any{"event_id": "4104", "event_type": "Win", "host": "canary-01", "timestamp": "2026-12-18T12:00:00Z", "raw": "SECRET-RAW-BODY password=hunter2"})
+	}
+	r.st.verdict = &storage.Verdict{ID: uuid.New(), Verdict: "partial", TargetHost: "canary-01", SIEMQuery: "<Reports/>", EventsFound: evs,
+		EventsExpected: map[string]any{"event_ids": []string{"4104", "4688"}, "found_ids": []string{"4104"}, "missing_ids": []string{"4688"}, "reason": "one of two", "window_seconds": 300}}
+	rule := r.rule
+	r.st.gaps = []storage.Gap{{ID: uuid.New(), TechniqueID: "T1059.001", GapType: "rule_gap", Description: "no rule", SigmaRuleID: &rule.ID}, {ID: uuid.New(), GapType: "telemetry_gap"}}
+	rec := r.do("rev", "GET", "/api/v1/missions/"+m.ID.String()+"/graph", "")
+	want(t, rec, 200)
+	if strings.Contains(rec.Body.String(), "SECRET-RAW-BODY") || strings.Contains(rec.Body.String(), "hunter2") {
+		t.Fatal("raw SIEM event body leaked into the graph")
+	}
+	d := decode(t, rec)
+	types := map[string]int{}
+	var verdict map[string]any
+	for _, n := range d["nodes"].([]any) {
+		nm := n.(map[string]any)
+		types[nm["type"].(string)]++
+		if nm["type"] == "verdict" {
+			verdict = nm["data"].(map[string]any)
+		}
+	}
+	if types["mission"] != 1 || types["step"] != 2 || types["verdict"] != 1 || types["gap"] != 2 || types["sigma"] != 1 {
+		t.Errorf("types = %v", types)
+	}
+	if got := len(verdict["events"].([]any)); got != 10 || verdict["events_found"].(float64) != 15 {
+		t.Errorf("events = %d / %v", got, verdict["events_found"])
+	}
+	if verdict["siem_query"] != "<Reports/>" || len(verdict["missing_ids"].([]any)) != 1 {
+		t.Errorf("evidence = %v", verdict)
+	}
+	if len(d["edges"].([]any)) < 6 {
+		t.Errorf("edges = %v", d["edges"])
+	}
+	want(t, r.do("", "GET", "/api/v1/missions/"+m.ID.String()+"/graph", ""), 401)
+	want(t, r.do("rev", "GET", "/api/v1/missions/"+uuid.NewString()+"/graph", ""), 404)
+	want(t, r.do("rev", "GET", "/api/v1/missions/x/graph", ""), 400)
+}

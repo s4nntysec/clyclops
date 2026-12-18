@@ -9,6 +9,7 @@ import { Badge, Banner, Button, Card, ErrorBox, Loading, PageHeader } from '@/co
 import { MISSION_TONE } from '@/lib/tones'
 import { dt } from '@/lib/format'
 import { useUser } from '@/lib/user'
+import { MissionGraphView } from '@/components/mission-graph'
 
 const UUID = /^[0-9a-f-]{36}$/i
 
@@ -18,6 +19,7 @@ function Detail() {
   const user = useUser()
   const q = useQuery({ queryKey: ['mission', id], enabled: UUID.test(id), queryFn: () => api.missions.get(id),
     refetchInterval: (query) => (query.state.data?.mission.status === 'running' ? 3_000 : false) })
+  const graph = useQuery({ queryKey: ['mission-graph', id, q.data?.mission.updated_at, q.data?.steps.length], enabled: !!q.data, queryFn: () => api.missions.graph(id) })
   const abort = useMutation({ mutationFn: () => api.missions.abort(id), onSuccess: () => qc.invalidateQueries({ queryKey: ['mission', id] }) })
   if (!UUID.test(id)) return <ErrorBox error={new Error('invalid mission id')} />
   if (q.isLoading) return <Loading />
@@ -47,6 +49,7 @@ function Detail() {
       </div>
       {m.status === 'running' && steps.some((s) => s.action === 'run' && !s.outcome) && (
         <Banner tone="blue">A step is in progress. If it is waiting for a reviewer, it appears under Approvals.</Banner>)}
+      {graph.data && graph.data.nodes.length > 1 && <Card title="Evidence graph"><MissionGraphView graph={graph.data} /></Card>}
       <Card title="Decisions">
         <Table><TableHeader><TableRow><TableHead>#</TableHead><TableHead>Action</TableHead><TableHead>Inject</TableHead><TableHead>Why</TableHead><TableHead>Outcome</TableHead><TableHead>Campaign</TableHead></TableRow></TableHeader>
           <TableBody>{steps.map((s) => (

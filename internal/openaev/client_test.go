@@ -30,6 +30,12 @@ type fake struct {
 	createCode, launchCode, getCode int
 }
 
+func (f *fake) with(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
+
 func (f *fake) calls(prefix string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -201,11 +207,13 @@ func TestMissingContractAbortsBeforeNetwork(t *testing.T) {
 
 func TestAmbiguousOrMissingAssetAborts(t *testing.T) {
 	f, c := newFake(t, 0)
-	f.endpoints = append(f.endpoints, map[string]any{"asset_id": "A9", "asset_name": "x", "endpoint_hostname": "canary-01"})
+	f.with(func() {
+		f.endpoints = append(f.endpoints, map[string]any{"asset_id": "A9", "asset_name": "x", "endpoint_hostname": "canary-01"})
+	})
 	if _, err := c.FireInject(context.Background(), "psh", "canary-01", nil, "c", false); !errors.Is(err, ErrAssetNotFound) {
 		t.Errorf("ambiguous: %v", err)
 	}
-	f.endpoints = nil
+	f.with(func() { f.endpoints = nil })
 	if _, err := c.FireInject(context.Background(), "psh", "canary-02", nil, "c2", false); !errors.Is(err, ErrAssetNotFound) {
 		t.Errorf("missing: %v", err)
 	}
@@ -216,7 +224,7 @@ func TestAmbiguousOrMissingAssetAborts(t *testing.T) {
 
 func TestWritesAreNeverRetried(t *testing.T) {
 	f, c := newFake(t, 3)
-	f.createCode = 500
+	f.with(func() { f.createCode = 500 })
 	if _, err := c.FireInject(context.Background(), "psh", "canary-01", nil, "c", false); err == nil {
 		t.Fatal("create 500 accepted")
 	}
@@ -224,7 +232,7 @@ func TestWritesAreNeverRetried(t *testing.T) {
 		t.Errorf("reqs = %v", f.reqs)
 	}
 	f2, c2 := newFake(t, 3)
-	f2.launchCode = 502
+	f2.with(func() { f2.launchCode = 502 })
 	_, err := c2.FireInject(context.Background(), "psh", "canary-01", nil, "c", false)
 	if err == nil || !strings.Contains(err.Error(), "AT1") {
 		t.Errorf("err = %v", err)
@@ -245,21 +253,21 @@ func TestStatusMappingAndWait(t *testing.T) {
 	if _, err := c.FireInject(context.Background(), "psh", "canary-01", nil, "c", false); err != nil {
 		t.Fatal(err)
 	}
-	f.statuses = []any{nil, "QUEUING", "EXECUTING", "EXECUTED"}
+	f.with(func() { f.statuses = []any{nil, "QUEUING", "EXECUTING", "EXECUTED"} })
 	res, err := c.WaitForCompletion(context.Background(), "c", 5*time.Second, time.Millisecond)
 	if err != nil || res.Status != StatusCompleted || res.StartedAt == nil || res.CompletedAt == nil {
 		t.Fatalf("%+v %v", res, err)
 	}
-	f.statuses = []any{"ERROR"}
+	f.with(func() { f.statuses = []any{"ERROR"} })
 	res, err = c.WaitForCompletion(context.Background(), "c", 5*time.Second, time.Millisecond)
 	if err != nil || res.Status != StatusFailed {
 		t.Errorf("%+v %v", res, err)
 	}
-	f.statuses = []any{"PARTIAL"}
+	f.with(func() { f.statuses = []any{"PARTIAL"} })
 	if res, _ = c.WaitForCompletion(context.Background(), "c", time.Second, time.Millisecond); res.Status != StatusFailed {
 		t.Errorf("partial must not read as success: %+v", res)
 	}
-	f.statuses = []any{"SOMETHING_NEW"}
+	f.with(func() { f.statuses = []any{"SOMETHING_NEW"} })
 	if _, err = c.WaitForCompletion(context.Background(), "c", time.Second, time.Millisecond); err == nil {
 		t.Error("unknown status accepted")
 	}
@@ -274,7 +282,7 @@ func TestWaitTimeoutAndCancel(t *testing.T) {
 	for i := range many {
 		many[i] = "EXECUTING"
 	}
-	f.statuses = many
+	f.with(func() { f.statuses = many })
 	if _, err := c.WaitForCompletion(context.Background(), "c", 30*time.Millisecond, time.Millisecond); !errors.Is(err, ErrTimeout) {
 		t.Errorf("err = %v", err)
 	}
@@ -283,7 +291,7 @@ func TestWaitTimeoutAndCancel(t *testing.T) {
 	if _, err := c.WaitForCompletion(ctx, "c", time.Second, time.Millisecond); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v", err)
 	}
-	f.getCode = 500
+	f.with(func() { f.getCode = 500 })
 	if _, err := c.WaitForCompletion(context.Background(), "c", time.Second, time.Millisecond); err == nil {
 		t.Error("server error ignored")
 	}
@@ -291,7 +299,7 @@ func TestWaitTimeoutAndCancel(t *testing.T) {
 
 func TestReadsRetryOn5xx(t *testing.T) {
 	f, c := newFake(t, 2)
-	f.getCode = 503
+	f.with(func() { f.getCode = 503 })
 	_, _ = c.FireInject(context.Background(), "psh", "canary-01", nil, "c", false)
 	_, _ = c.GetCampaignStatus(context.Background(), "c")
 	if n := f.calls("GET /api/atomic-testings/AT1"); n != 3 {

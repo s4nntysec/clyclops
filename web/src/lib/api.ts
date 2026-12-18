@@ -1,6 +1,6 @@
 import type {
-  Approval, AuditEntry, CampaignDetail, Campaign, ChainResult, CoverageGap, Health, Inject, Page,
-  Mission, MissionBudget, MissionStep, Scope, Settings, SigmaRule, Suggestion, Summary, Tactic, TrendPoint, User,
+  Approval, Contract, AuditEntry, CampaignDetail, Campaign, ChainResult, CoverageGap, Health, Inject, Page,
+  Mission, MissionBudget, MissionGraph, MissionStep, Scope, Settings, SigmaRule, Suggestion, Summary, Tactic, TrendPoint, User,
 } from './types'
 
 const API_BASE = '/api/v1'
@@ -46,6 +46,10 @@ export interface CreateCampaign {
 }
 export interface CreateResult { campaign_id: string; status: string; approval_required: boolean; approval_id?: string }
 
+export interface CreateInject {
+  id: string; technique_id: string; technique_name: string; tactic: string; description: string
+  expected_event_ids: string[]; detection_window_seconds: number; blast_radius: 'low' | 'medium'; injector_contract_id: string
+}
 export interface StartMission {
   goal: string; target_host: string; mode: 'execute' | 'measure'; dry_run: boolean; budget: Partial<MissionBudget>
 }
@@ -65,6 +69,7 @@ export const api = {
   missions: {
     list: () => apiFetch<{ items: Mission[] }>('/missions'),
     get: (id: string) => apiFetch<{ mission: Mission; steps: MissionStep[] }>(`/missions/${encodeURIComponent(id)}`),
+    graph: (id: string) => apiFetch<MissionGraph>(`/missions/${encodeURIComponent(id)}/graph`),
     start: (b: StartMission) => post<{ mission_id: string; status: string }>('/missions', b),
     abort: (id: string) => apiFetch<{ status: string }>(`/missions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
@@ -86,7 +91,14 @@ export const api = {
     trend: (p: { metric?: string; days?: number; granularity?: string }) =>
       apiFetch<{ items: TrendPoint[] }>('/scoreboard/trend' + toQueryString(p)),
   },
-  catalog: { list: () => apiFetch<{ items: Inject[] }>('/catalog') },
+  catalog: {
+    list: () => apiFetch<{ items: Inject[] }>('/catalog'),
+    contracts: () => apiFetch<{ items: Contract[] }>('/catalog/contracts'),
+    create: (b: CreateInject) => post<Inject>('/catalog', b),
+    approve: (id: string) => post<Inject>(`/catalog/${encodeURIComponent(id)}/approve`),
+    revoke: (id: string) => post<Inject>(`/catalog/${encodeURIComponent(id)}/revoke`),
+    remove: (id: string) => apiFetch<void>(`/catalog/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
   scope: { get: () => apiFetch<Scope>('/scope') },
   audit: {
     list: (p?: Params) => apiFetch<{ items: AuditEntry[] }>('/audit' + toQueryString(p)),

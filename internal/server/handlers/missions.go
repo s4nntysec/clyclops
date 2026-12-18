@@ -72,6 +72,7 @@ func (a *api) missionsRouter() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/", a.listMissions)
 	r.Get("/{id}", a.getMission)
+	r.Get("/{id}/graph", a.missionGraph)
 	// Autonomous chaining is more powerful than a single campaign: reviewers are read-only.
 	w := r.With(server.RoleMiddleware(server.RoleOperator, server.RoleAdmin))
 	w.Post("/", a.startMission)

@@ -51,7 +51,9 @@ export interface Inject {
   id: string; technique_id: string; technique_name: string; tactic: string; description: string
   data_sources: string[]; expected_event_ids: string[]; detection_window_seconds: number
   blast_radius: 'low' | 'medium' | 'high'; approved: boolean; cost_estimate: string
+  source?: 'file' | 'custom'; created_by?: string; approved_by?: string; executable?: boolean
 }
+export interface Contract { id: string; label: string; platforms: string[] | null; injector_type: string; executable: boolean }
 export interface Summary {
   days: number; since: string; until: string; campaigns: number; detected: number; partial: number
   miss: number; inconclusive: number; conclusive: number
@@ -106,3 +108,7 @@ export interface MissionStep {
   seq: number; action: 'run' | 'stop'; inject_id: string | null; rationale: string
   campaign_id: string | null; outcome: string | null; created_at: string
 }
+
+export interface GraphNode { id: string; type: 'mission' | 'step' | 'verdict' | 'gap' | 'sigma'; label: string; status?: string; data?: Record<string, unknown> }
+export interface GraphEdge { from: string; to: string; label?: string }
+export interface MissionGraph { nodes: GraphNode[]; edges: GraphEdge[] }

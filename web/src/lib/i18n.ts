@@ -3,7 +3,7 @@ export type Lang = 'en' | 'pt-BR'
 export const messages = {
   en: {
     'nav.dashboard': 'Dashboard', 'nav.campaigns': 'Campaigns', 'nav.techniques': 'Techniques', 'nav.gaps': 'Gaps',
-    'nav.sigma': 'Sigma rules', 'nav.approvals': 'Approvals', 'nav.audit': 'Audit', 'nav.missions': 'Missions', 'nav.settings': 'Settings',
+    'nav.sigma': 'Sigma rules', 'nav.approvals': 'Approvals', 'nav.audit': 'Audit', 'nav.missions': 'Missions', 'nav.injects': 'Injects', 'nav.settings': 'Settings',
     'auth.login': 'Sign in', 'auth.logout': 'Sign out', 'auth.username': 'Username', 'auth.password': 'Password',
     'common.noData': 'No data', 'common.loading': 'Loading…', 'common.cancel': 'Cancel', 'common.confirm': 'Confirm',
     'verdict.detected': 'Detected', 'verdict.partial': 'Partial', 'verdict.miss': 'Miss', 'verdict.inconclusive': 'Inconclusive',
@@ -13,7 +13,7 @@ export const messages = {
   },
   'pt-BR': {
     'nav.dashboard': 'Painel', 'nav.campaigns': 'Campanhas', 'nav.techniques': 'Técnicas', 'nav.gaps': 'Lacunas',
-    'nav.sigma': 'Regras Sigma', 'nav.approvals': 'Aprovações', 'nav.audit': 'Auditoria', 'nav.missions': 'Missões', 'nav.settings': 'Configurações',
+    'nav.sigma': 'Regras Sigma', 'nav.approvals': 'Aprovações', 'nav.audit': 'Auditoria', 'nav.missions': 'Missões', 'nav.injects': 'Injects', 'nav.settings': 'Configurações',
     'auth.login': 'Entrar', 'auth.logout': 'Sair', 'auth.username': 'Usuário', 'auth.password': 'Senha',
     'common.noData': 'Sem dados', 'common.loading': 'Carregando…', 'common.cancel': 'Cancelar', 'common.confirm': 'Confirmar',
     'verdict.detected': 'Detectado', 'verdict.partial': 'Parcial', 'verdict.miss': 'Não detectado', 'verdict.inconclusive': 'Inconclusivo',
