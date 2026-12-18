@@ -1,0 +1,10 @@
+DROP TRIGGER IF EXISTS audit_log_no_update_delete ON audit_log;
+DROP FUNCTION IF EXISTS audit_log_immutable();
+DROP TABLE IF EXISTS approvals;
+DROP TABLE IF EXISTS audit_log;
+DROP TABLE IF EXISTS gaps;
+DROP TABLE IF EXISTS sigma_rules;
+DROP TABLE IF EXISTS verdicts;
+DROP TABLE IF EXISTS injects;
+DROP TABLE IF EXISTS campaigns;
+DROP TABLE IF EXISTS users;
