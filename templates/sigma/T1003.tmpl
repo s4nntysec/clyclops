@@ -1,0 +1,21 @@
+{{/* T1003 - OS Credential Dumping: credential file reads. */}}
+{{define "logsource" -}}
+logsource:
+    category: process_creation
+    product: linux
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection:
+        CommandLine|contains:
+            - '/etc/shadow'
+            - '/etc/master.passwd'
+    condition: selection
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Backup and account-management tooling
+{{- end}}
+
+{{define "level"}}high{{end}}

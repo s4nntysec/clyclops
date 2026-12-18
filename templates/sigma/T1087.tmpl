@@ -1,0 +1,23 @@
+{{/* T1087 - Account Discovery (net user / /etc/passwd). */}}
+{{define "logsource" -}}
+logsource:
+    category: process_creation
+    product: windows
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection_img:
+        Image|endswith:
+            - '\net.exe'
+            - '\net1.exe'
+    selection_cli:
+        CommandLine|contains: ' user'
+    condition: selection_img and selection_cli
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Helpdesk and inventory tooling enumerating local accounts
+{{- end}}
+
+{{define "level"}}low{{end}}

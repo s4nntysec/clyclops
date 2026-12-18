@@ -449,3 +449,24 @@ func TestValidateRejectsMalformedRules(t *testing.T) {
 		}
 	}
 }
+
+// Every inject in the shipped catalog must be able to produce a valid rule.
+func TestEveryShippedInjectHasAValidSigmaTemplate(t *testing.T) {
+	cat, err := catalog.Load("../../catalog/injects.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range cat.All() {
+		r := newRig(t, shippedDir)
+		g := gap("rule_gap")
+		g.TechniqueID = in.TechniqueID
+		res, err := r.w.Generate(context.Background(), Input{Gap: g, Inject: in})
+		if err != nil {
+			t.Errorf("%s (%s): %v", in.ID, in.SigmaTemplate, err)
+			continue
+		}
+		if err := Validate(res.Rule.SigmaYAML); err != nil {
+			t.Errorf("%s: invalid rule: %v", in.ID, err)
+		}
+	}
+}

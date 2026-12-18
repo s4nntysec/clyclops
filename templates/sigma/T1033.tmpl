@@ -1,0 +1,19 @@
+{{/* T1033 - System Owner/User Discovery (whoami). */}}
+{{define "logsource" -}}
+logsource:
+    category: process_creation
+    product: windows
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection:
+        Image|endswith: '\whoami.exe'
+    condition: selection
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Administrators and scripts checking their own context
+{{- end}}
+
+{{define "level"}}low{{end}}

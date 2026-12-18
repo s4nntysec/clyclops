@@ -1,0 +1,19 @@
+{{/* T1057 - Process Discovery (tasklist). */}}
+{{define "logsource" -}}
+logsource:
+    category: process_creation
+    product: windows
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection:
+        Image|endswith: '\tasklist.exe'
+    condition: selection
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Monitoring agents and administrators
+{{- end}}
+
+{{define "level"}}low{{end}}

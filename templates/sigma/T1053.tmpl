@@ -1,0 +1,20 @@
+{{/* T1053 - Scheduled Task creation. */}}
+{{define "logsource" -}}
+logsource:
+    category: process_creation
+    product: windows
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection:
+        Image|endswith: '\schtasks.exe'
+        CommandLine|contains: '/create'
+    condition: selection
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Software installers and deployment tools creating tasks
+{{- end}}
+
+{{define "level"}}medium{{end}}

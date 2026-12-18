@@ -24,3 +24,123 @@ injects:
     approved: true
     cost_estimate: low
     sigma_template: T1055
+
+  # ---- Discovery (read-only, low blast radius) ----
+  - id: win-whoami
+    technique_id: T1033
+    technique_name: "System Owner/User Discovery"
+    tactic: discovery
+    description: "Consulta o usuário atual (whoami /all)"
+    data_sources: [process_creation]
+    expected_event_ids: ["4688", "1"]
+    detection_window_seconds: 120
+    blast_radius: low
+    approved: true
+    cost_estimate: low
+    sigma_template: T1033
+
+  - id: win-local-accounts
+    technique_id: T1087.001
+    technique_name: "Local Account Discovery"
+    tactic: discovery
+    description: "Enumera contas locais (net user)"
+    data_sources: [process_creation]
+    expected_event_ids: ["4688", "1"]
+    detection_window_seconds: 120
+    blast_radius: low
+    approved: true
+    cost_estimate: low
+    sigma_template: T1087
+
+  - id: win-system-info
+    technique_id: T1082
+    technique_name: "System Information Discovery"
+    tactic: discovery
+    description: "Coleta informações do sistema (systeminfo)"
+    data_sources: [process_creation]
+    expected_event_ids: ["4688", "1"]
+    detection_window_seconds: 120
+    blast_radius: low
+    approved: true
+    cost_estimate: low
+    sigma_template: T1082
+
+  - id: win-process-list
+    technique_id: T1057
+    technique_name: "Process Discovery"
+    tactic: discovery
+    description: "Lista processos em execução (tasklist)"
+    data_sources: [process_creation]
+    expected_event_ids: ["4688", "1"]
+    detection_window_seconds: 120
+    blast_radius: low
+    approved: true
+    cost_estimate: low
+    sigma_template: T1057
+
+  - id: linux-local-accounts
+    technique_id: T1087.001
+    technique_name: "Local Account Discovery (Linux)"
+    tactic: discovery
+    description: "Lê /etc/passwd para enumerar contas locais"
+    data_sources: [process_creation, file_access]
+    expected_event_ids: ["execve", "open"]
+    detection_window_seconds: 120
+    blast_radius: low
+    approved: true
+    cost_estimate: low
+    sigma_template: T1087
+
+  # ---- Persistence (changes state; requires approval, cleaned up by the contract) ----
+  - id: win-schtask-create
+    technique_id: T1053.005
+    technique_name: "Scheduled Task"
+    tactic: persistence
+    description: "Cria tarefa agendada inofensiva (e a remove em seguida)"
+    data_sources: [process_creation, scheduled_task]
+    expected_event_ids: ["4698", "4688"]
+    detection_window_seconds: 180
+    blast_radius: medium
+    approved: true
+    cost_estimate: low
+    sigma_template: T1053
+
+  - id: win-runkey
+    technique_id: T1547.001
+    technique_name: "Registry Run Keys / Startup Folder"
+    tactic: persistence
+    description: "Cria chave Run inofensiva no registro (e a remove em seguida)"
+    data_sources: [registry]
+    expected_event_ids: ["4657", "13"]
+    detection_window_seconds: 180
+    blast_radius: medium
+    approved: true
+    cost_estimate: low
+    sigma_template: T1547
+
+  # ---- Credential access (reads sensitive files; requires approval) ----
+  - id: linux-bash-history
+    technique_id: T1552.003
+    technique_name: "Bash History"
+    tactic: credential_access
+    description: "Lê ~/.bash_history do usuário do agente"
+    data_sources: [process_creation, file_access]
+    expected_event_ids: ["execve", "open"]
+    detection_window_seconds: 120
+    blast_radius: medium
+    approved: true
+    cost_estimate: low
+    sigma_template: T1552
+
+  - id: linux-shadow-read
+    technique_id: T1003.008
+    technique_name: "/etc/passwd and /etc/shadow"
+    tactic: credential_access
+    description: "Lê arquivos de credenciais locais (copiados para /tmp e removidos ao final)"
+    data_sources: [process_creation, file_access]
+    expected_event_ids: ["execve", "open"]
+    detection_window_seconds: 120
+    blast_radius: medium
+    approved: true
+    cost_estimate: low
+    sigma_template: T1003

@@ -1,0 +1,19 @@
+{{/* T1082 - System Information Discovery (systeminfo). */}}
+{{define "logsource" -}}
+logsource:
+    category: process_creation
+    product: windows
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection:
+        Image|endswith: '\systeminfo.exe'
+    condition: selection
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Inventory and troubleshooting tooling
+{{- end}}
+
+{{define "level"}}low{{end}}

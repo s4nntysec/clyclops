@@ -1,0 +1,19 @@
+{{/* T1552 - Unsecured Credentials: shell history reads. */}}
+{{define "logsource" -}}
+logsource:
+    category: process_creation
+    product: linux
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection:
+        CommandLine|contains: '.bash_history'
+    condition: selection
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Users inspecting their own shell history
+{{- end}}
+
+{{define "level"}}medium{{end}}

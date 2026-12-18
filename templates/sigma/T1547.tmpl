@@ -1,0 +1,21 @@
+{{/* T1547 - Registry Run Keys persistence. */}}
+{{define "logsource" -}}
+logsource:
+    category: registry_set
+    product: windows
+{{- end}}
+
+{{define "detection" -}}
+detection:
+    selection:
+        TargetObject|contains:
+            - '\CurrentVersion\Run'
+            - '\CurrentVersion\RunOnce'
+    condition: selection
+{{- end}}
+
+{{define "falsepositives" -}}
+    - Legitimate software registering autostart entries
+{{- end}}
+
+{{define "level"}}medium{{end}}
