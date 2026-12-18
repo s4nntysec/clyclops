@@ -1,6 +1,6 @@
 import type {
   Approval, AuditEntry, CampaignDetail, Campaign, ChainResult, CoverageGap, Health, Inject, Page,
-  Scope, Settings, SigmaRule, Suggestion, Summary, Tactic, TrendPoint, User,
+  Mission, MissionBudget, MissionStep, Scope, Settings, SigmaRule, Suggestion, Summary, Tactic, TrendPoint, User,
 } from './types'
 
 const API_BASE = '/api/v1'
@@ -46,6 +46,10 @@ export interface CreateCampaign {
 }
 export interface CreateResult { campaign_id: string; status: string; approval_required: boolean; approval_id?: string }
 
+export interface StartMission {
+  goal: string; target_host: string; mode: 'execute' | 'measure'; dry_run: boolean; budget: Partial<MissionBudget>
+}
+
 export const api = {
   auth: {
     login: (username: string, password: string) => post<{ user: User }>('/auth/login', { username, password }),
@@ -57,6 +61,12 @@ export const api = {
     create: (b: CreateCampaign) => post<CreateResult>('/campaigns', b),
     get: (id: string) => apiFetch<CampaignDetail>(`/campaigns/${encodeURIComponent(id)}`),
     abort: (id: string) => apiFetch<void>(`/campaigns/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
+  missions: {
+    list: () => apiFetch<{ items: Mission[] }>('/missions'),
+    get: (id: string) => apiFetch<{ mission: Mission; steps: MissionStep[] }>(`/missions/${encodeURIComponent(id)}`),
+    start: (b: StartMission) => post<{ mission_id: string; status: string }>('/missions', b),
+    abort: (id: string) => apiFetch<{ status: string }>(`/missions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   },
   approvals: {
     pending: () => apiFetch<{ items: Approval[] }>('/approvals'),

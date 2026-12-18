@@ -2,7 +2,7 @@
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { useEffect } from 'react'
-import { Activity, ClipboardCheck, Eye, FileCode2, Grid3x3, LayoutDashboard, LogOut, ScrollText, Settings, ShieldAlert } from 'lucide-react'
+import { Activity, Bot, ClipboardCheck, Eye, FileCode2, Grid3x3, LayoutDashboard, LogOut, ScrollText, Settings, ShieldAlert } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, APIError } from '@/lib/api'
 import { UserCtx } from '@/lib/user'
@@ -10,7 +10,7 @@ import { useLang, useT } from '@/components/providers'
 import { Loading } from '@/components/ui'
 
 const NAV = [
-  ['dashboard', '/dashboard/', LayoutDashboard], ['campaigns', '/campaigns/', Activity], ['techniques', '/techniques/', Grid3x3],
+  ['dashboard', '/dashboard/', LayoutDashboard], ['campaigns', '/campaigns/', Activity], ['missions', '/missions/', Bot], ['techniques', '/techniques/', Grid3x3],
   ['gaps', '/gaps/', ShieldAlert], ['sigma', '/sigma/', FileCode2], ['approvals', '/approvals/', ClipboardCheck],
   ['audit', '/audit/', ScrollText], ['settings', '/settings/', Settings],
 ] as const

@@ -92,3 +92,17 @@ export type SSEEvent =
   | { type: 'gap'; data: { gap_type: GapType; technique_id: string } }
   | { type: 'sigma'; data: { sigma_rule_id: string; title: string; status: SigmaStatus } }
   | { type: 'done'; data: Record<string, never> }
+
+export interface MissionBudget {
+  max_steps: number; max_duration_seconds: number; max_planner_calls: number
+  max_repeats_per_inject: number; max_consecutive_failures: number; max_blast_radius: 'low' | 'medium'
+}
+export interface Mission {
+  id: string; goal: string; target_host: string; mode: 'execute' | 'measure'; dry_run: boolean; planner: string
+  status: 'running' | 'completed' | 'exhausted' | 'aborted' | 'error'; stop_reason: string | null
+  budget: Partial<MissionBudget>; usage: Record<string, number>; initiated_by: string; created_at: string; updated_at: string
+}
+export interface MissionStep {
+  seq: number; action: 'run' | 'stop'; inject_id: string | null; rationale: string
+  campaign_id: string | null; outcome: string | null; created_at: string
+}
