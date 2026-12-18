@@ -623,3 +623,56 @@ func TestTransitionSigmaRuleStatusIsConditional(t *testing.T) {
 		t.Errorf("ping: %v", err)
 	}
 }
+
+func TestMissions(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	m := &Mission{Goal: "cobrir execution", TargetHost: "canary-01", Mode: "execute", Planner: "heuristic",
+		Budget: map[string]any{"max_steps": 3}, InitiatedBy: "alice"}
+	if err := s.InsertMission(ctx, m); err != nil || m.ID == uuid.Nil || m.Status != "running" {
+		t.Fatalf("insert: %v %+v", err, m)
+	}
+	if err := s.InsertMission(ctx, &Mission{Goal: "x", TargetHost: "h", Mode: "bogus", Planner: "p", Budget: map[string]any{}, InitiatedBy: "a"}); err == nil {
+		t.Error("bad mode accepted")
+	}
+	c := newCampaign(t, s)
+	inj := "psh-encodedcmd"
+	st := &MissionStep{MissionID: m.ID, Seq: 1, Action: "run", InjectID: &inj, Rationale: "r", CampaignID: &c.ID}
+	if err := s.InsertMissionStep(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertMissionStep(ctx, &MissionStep{MissionID: m.ID, Seq: 1, Action: "stop"}); err == nil {
+		t.Error("duplicate seq accepted")
+	}
+	if err := s.UpdateMissionStepOutcome(ctx, st.ID, "miss"); err != nil {
+		t.Fatal(err)
+	}
+	steps, err := s.ListMissionSteps(ctx, m.ID)
+	if err != nil || len(steps) != 1 || steps[0].Outcome == nil || *steps[0].Outcome != "miss" || *steps[0].CampaignID != c.ID {
+		t.Fatalf("steps = %+v, %v", steps, err)
+	}
+	if err := s.UpdateMissionUsage(ctx, m.ID, map[string]any{"steps": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if run, err := s.ListRunningMissions(ctx); err != nil || len(run) != 1 {
+		t.Fatalf("running = %v, %v", run, err)
+	}
+	if err := s.FinishMission(ctx, m.ID, "exhausted", "budget", map[string]any{"steps": 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishMission(ctx, m.ID, "aborted", "late", nil); !errors.Is(err, ErrNotPending) {
+		t.Errorf("second finish = %v", err)
+	}
+	if err := s.FinishMission(ctx, uuid.New(), "aborted", "x", nil); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown finish = %v", err)
+	}
+	got, err := s.GetMission(ctx, m.ID)
+	if err != nil || got.Status != "exhausted" || got.StopReason == nil || *got.StopReason != "budget" {
+		t.Fatalf("get = %+v, %v", got, err)
+	}
+	if _, err := s.GetMission(ctx, uuid.New()); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown get = %v", err)
+	}
+	if l, err := s.ListMissions(ctx, 10); err != nil || len(l) != 1 {
+		t.Fatalf("list = %v, %v", l, err)
+	}
+}

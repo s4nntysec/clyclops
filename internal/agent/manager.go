@@ -1,0 +1,292 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/soow-sigma/cyclops/internal/auditlog"
+	"github.com/soow-sigma/cyclops/internal/catalog"
+	"github.com/soow-sigma/cyclops/internal/config"
+	"github.com/soow-sigma/cyclops/internal/orchestrator"
+	"github.com/soow-sigma/cyclops/internal/storage"
+)
+
+// Store is the persistence port (satisfied by *storage.Store).
+type Store interface {
+	InsertMission(ctx context.Context, m *storage.Mission) error
+	GetMission(ctx context.Context, id uuid.UUID) (*storage.Mission, error)
+	ListMissions(ctx context.Context, limit int) ([]storage.Mission, error)
+	UpdateMissionUsage(ctx context.Context, id uuid.UUID, usage map[string]any) error
+	FinishMission(ctx context.Context, id uuid.UUID, status, reason string, usage map[string]any) error
+	InsertMissionStep(ctx context.Context, st *storage.MissionStep) error
+	UpdateMissionStepOutcome(ctx context.Context, id uuid.UUID, outcome string) error
+	ListMissionSteps(ctx context.Context, missionID uuid.UUID) ([]storage.MissionStep, error)
+	ListRunningMissions(ctx context.Context) ([]storage.Mission, error)
+	GetCampaign(ctx context.Context, id uuid.UUID) (*storage.Campaign, error)
+	GetVerdictByCampaign(ctx context.Context, campaignID uuid.UUID) (*storage.Verdict, error)
+	ListGapsByCampaign(ctx context.Context, campaignID uuid.UUID) ([]storage.Gap, error)
+}
+
+// Runner starts and aborts campaigns (satisfied by *orchestrator.Orchestrator).
+type Runner interface {
+	Submit(ctx context.Context, req orchestrator.SubmitRequest) (*orchestrator.SubmitResult, error)
+	Abort(ctx context.Context, id uuid.UUID, actor orchestrator.Actor) error
+}
+
+// Catalog lists the injects (satisfied by *catalog.Catalog).
+type Catalog interface {
+	ListApproved() []catalog.InjectSpec
+}
+
+// Auditor records audit entries.
+type Auditor interface {
+	Log(ctx context.Context, entityType, entityID, action, actor string, payload map[string]any) (*auditlog.Entry, error)
+}
+
+// Options configures a Manager.
+type Options struct {
+	Scope config.ScopeConfig
+	// PollInterval is how often a running campaign is polled (default 3s).
+	PollInterval time.Duration
+	// CampaignTimeout bounds one campaign, approval wait included (default 30m).
+	CampaignTimeout time.Duration
+	// MaxMissions bounds missions running at once (default 2).
+	MaxMissions int
+	Now         func() time.Time
+}
+
+// StartRequest asks for a mission.
+type StartRequest struct {
+	Goal       string
+	TargetHost string
+	Mode       string // measure|execute
+	DryRun     bool
+	Budget     Budget
+	Actor      orchestrator.Actor
+}
+
+// Manager owns running missions.
+type Manager struct {
+	st      Store
+	run     Runner
+	cat     Catalog
+	planner Planner
+	au      Auditor
+	opt     Options
+
+	base context.Context
+	stop context.CancelFunc
+	wg   sync.WaitGroup
+
+	mu      sync.Mutex
+	cancels map[uuid.UUID]context.CancelFunc
+	byHost  map[string]uuid.UUID
+}
+
+// New builds a Manager. au may be nil.
+func New(st Store, run Runner, cat Catalog, p Planner, au Auditor, opt Options) *Manager {
+	if opt.PollInterval <= 0 {
+		opt.PollInterval = 3 * time.Second
+	}
+	if opt.CampaignTimeout <= 0 {
+		opt.CampaignTimeout = 30 * time.Minute
+	}
+	if opt.MaxMissions <= 0 {
+		opt.MaxMissions = 2
+	}
+	if opt.Now == nil {
+		opt.Now = func() time.Time { return time.Now().UTC() }
+	}
+	base, stop := context.WithCancel(context.Background())
+	return &Manager{st: st, run: run, cat: cat, planner: p, au: au, opt: opt, base: base, stop: stop,
+		cancels: map[uuid.UUID]context.CancelFunc{}, byHost: map[string]uuid.UUID{}}
+}
+
+// Wait blocks until every mission goroutine has ended (tests, shutdown).
+func (m *Manager) Wait() { m.wg.Wait() }
+
+// Shutdown aborts running missions and waits for them or ctx.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.stop()
+	done := make(chan struct{})
+	go func() { m.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// NormalizeBudget applies defaults and rejects values above the hard limits.
+func NormalizeBudget(b Budget) (Budget, error) {
+	def := func(v *int, d int) {
+		if *v == 0 {
+			*v = d
+		}
+	}
+	def(&b.MaxSteps, 5)
+	def(&b.MaxDurationSecs, 3600)
+	def(&b.MaxPlannerCalls, 20)
+	def(&b.MaxRepeats, 1)
+	def(&b.MaxFailures, 2)
+	if b.MaxBlast == "" {
+		b.MaxBlast = "low"
+	}
+	switch {
+	case b.MaxSteps < 1 || b.MaxSteps > HardMaxSteps:
+		return b, fmt.Errorf("%w: max_steps must be 1..%d", ErrInvalid, HardMaxSteps)
+	case b.MaxDurationSecs < 60 || time.Duration(b.MaxDurationSecs)*time.Second > HardMaxDuration:
+		return b, fmt.Errorf("%w: max_duration_seconds must be 60..%d", ErrInvalid, int(HardMaxDuration/time.Second))
+	case b.MaxPlannerCalls < 1 || b.MaxPlannerCalls > HardMaxPlannerCall:
+		return b, fmt.Errorf("%w: max_planner_calls must be 1..%d", ErrInvalid, HardMaxPlannerCall)
+	case b.MaxRepeats < 1 || b.MaxRepeats > HardMaxRepeats:
+		return b, fmt.Errorf("%w: max_repeats_per_inject must be 1..%d", ErrInvalid, HardMaxRepeats)
+	case b.MaxFailures < 1 || b.MaxFailures > HardMaxFailures:
+		return b, fmt.Errorf("%w: max_consecutive_failures must be 1..%d", ErrInvalid, HardMaxFailures)
+	case b.MaxBlast != "low" && b.MaxBlast != "medium":
+		return b, fmt.Errorf("%w: max_blast_radius must be low or medium (high is never autonomous)", ErrInvalid)
+	}
+	return b, nil
+}
+
+func inList(list []string, v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return false
+	}
+	for _, s := range list {
+		if strings.EqualFold(strings.TrimSpace(s), v) {
+			return true
+		}
+	}
+	return false
+}
+
+// Start validates and launches a mission in the background.
+func (m *Manager) Start(ctx context.Context, req StartRequest) (*storage.Mission, error) {
+	const op = "agent.Start"
+	goal := strings.TrimSpace(req.Goal)
+	switch {
+	case strings.TrimSpace(req.Actor.Username) == "":
+		return nil, fmt.Errorf("%s: %w: actor is required", op, ErrInvalid)
+	case goal == "" || len(goal) > 500:
+		return nil, fmt.Errorf("%s: %w: goal must be 1..500 characters", op, ErrInvalid)
+	case req.Mode != orchestrator.ModeMeasure && req.Mode != orchestrator.ModeExecute:
+		return nil, fmt.Errorf("%s: %w: mode must be measure or execute", op, ErrInvalid)
+	case !inList(m.opt.Scope.CanaryHosts, req.TargetHost):
+		return nil, fmt.Errorf("%s: %w: host %q is outside the canary scope", op, ErrInvalid, req.TargetHost)
+	}
+	b, err := NormalizeBudget(req.Budget)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	host := strings.ToLower(strings.TrimSpace(req.TargetHost))
+
+	m.mu.Lock()
+	if _, busy := m.byHost[host]; busy {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%s: %w", op, ErrBusy)
+	}
+	if len(m.cancels) >= m.opt.MaxMissions {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%s: %w: too many missions running", op, ErrBusy)
+	}
+	mis := &storage.Mission{Goal: goal, TargetHost: strings.TrimSpace(req.TargetHost), Mode: req.Mode, DryRun: req.DryRun,
+		Planner: m.planner.Name(), Budget: budgetMap(b), InitiatedBy: req.Actor.Username}
+	if err := m.st.InsertMission(ctx, mis); err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	mctx, cancel := context.WithCancel(m.base)
+	m.cancels[mis.ID] = cancel
+	m.byHost[host] = mis.ID
+	m.mu.Unlock()
+
+	m.audit(ctx, mis.ID, "mission_started", req.Actor.Username, map[string]any{
+		"goal": goal, "target_host": mis.TargetHost, "mode": mis.Mode, "dry_run": mis.DryRun,
+		"planner": mis.Planner, "budget": mis.Budget})
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.loop(mctx, mis, b)
+		cancel()
+		m.mu.Lock()
+		delete(m.cancels, mis.ID)
+		delete(m.byHost, host)
+		m.mu.Unlock()
+	}()
+	return mis, nil
+}
+
+// Abort stops a running mission and its current campaign.
+func (m *Manager) Abort(ctx context.Context, id uuid.UUID, actor orchestrator.Actor) error {
+	mis, err := m.st.GetMission(ctx, id)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if mis.Status != StatusRunning {
+		return ErrFinished
+	}
+	m.audit(ctx, id, "mission_abort_requested", actor.Username, nil)
+	m.mu.Lock()
+	cancel, ok := m.cancels[id]
+	m.mu.Unlock()
+	if ok {
+		cancel() // the loop records "aborted" and aborts its campaign
+		return nil
+	}
+	// Not running in this process (orphan): close it directly.
+	if err := m.st.FinishMission(ctx, id, StatusAborted, "aborted by "+actor.Username, mis.Usage); err != nil && !errors.Is(err, storage.ErrNotPending) {
+		return err
+	}
+	return nil
+}
+
+// RecoverOrphans marks missions left "running" by a crashed process as errored.
+func (m *Manager) RecoverOrphans(ctx context.Context) (int, error) {
+	run, err := m.st.ListRunningMissions(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	m.mu.Lock()
+	active := map[uuid.UUID]bool{}
+	for id := range m.cancels {
+		active[id] = true
+	}
+	m.mu.Unlock()
+	for _, mis := range run {
+		if active[mis.ID] {
+			continue
+		}
+		if err := m.st.FinishMission(ctx, mis.ID, StatusError, "process restarted while mission was running", mis.Usage); err == nil {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func budgetMap(b Budget) map[string]any {
+	return map[string]any{"max_steps": b.MaxSteps, "max_duration_seconds": b.MaxDurationSecs,
+		"max_planner_calls": b.MaxPlannerCalls, "max_repeats_per_inject": b.MaxRepeats,
+		"max_consecutive_failures": b.MaxFailures, "max_blast_radius": b.MaxBlast}
+}
+
+func (m *Manager) audit(ctx context.Context, id uuid.UUID, action, actor string, payload map[string]any) {
+	if m.au == nil {
+		return
+	}
+	if _, err := m.au.Log(ctx, "mission", id.String(), action, actor, payload); err != nil {
+		slog.WarnContext(ctx, "agent: audit failed", "mission", id, "action", action, "err", err)
+	}
+}

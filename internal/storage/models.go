@@ -140,3 +140,34 @@ type ScoreRow struct {
 	Verdict     string
 	MTTDSeconds *int
 }
+
+// Mission is an autonomous goal-driven run: the agent chains campaigns inside
+// a budget. Budget and Usage are JSON documents owned by the agent package.
+type Mission struct {
+	ID          uuid.UUID
+	Goal        string
+	TargetHost  string
+	Mode        string // measure|execute
+	DryRun      bool
+	Planner     string
+	Status      string // running|completed|exhausted|aborted|error
+	StopReason  *string
+	Budget      map[string]any
+	Usage       map[string]any
+	InitiatedBy string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+// MissionStep is one decision of the agent and, for "run", its campaign.
+type MissionStep struct {
+	ID         uuid.UUID
+	MissionID  uuid.UUID
+	Seq        int
+	Action     string // run|stop
+	InjectID   *string
+	Rationale  string
+	CampaignID *uuid.UUID
+	Outcome    *string
+	CreatedAt  time.Time
+}

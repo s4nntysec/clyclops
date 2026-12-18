@@ -697,3 +697,136 @@ func (s *Store) Range(ctx context.Context, fromSeq, toSeq int64) ([]auditlog.Ent
 }
 
 var _ auditlog.Store = (*Store)(nil)
+
+// ------------------------------------------------------------------ missions
+
+const missionCols = `id, goal, target_host, mode, dry_run, planner, status, stop_reason, budget, usage, initiated_by, created_at, updated_at`
+
+func scanMission(r pgx.Row) (*Mission, error) {
+	var m Mission
+	if err := r.Scan(&m.ID, &m.Goal, &m.TargetHost, &m.Mode, &m.DryRun, &m.Planner, &m.Status,
+		&m.StopReason, &m.Budget, &m.Usage, &m.InitiatedBy, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// InsertMission stores a running mission and fills ID and timestamps.
+func (s *Store) InsertMission(ctx context.Context, m *Mission) error {
+	if m.Usage == nil {
+		m.Usage = map[string]any{}
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO missions (goal, target_host, mode, dry_run, planner, status, budget, usage, initiated_by)
+		VALUES ($1,$2,$3,$4,$5,'running',$6,$7,$8) RETURNING id, status, created_at, updated_at`,
+		m.Goal, m.TargetHost, m.Mode, m.DryRun, m.Planner, m.Budget, m.Usage, m.InitiatedBy,
+	).Scan(&m.ID, &m.Status, &m.CreatedAt, &m.UpdatedAt)
+	return mapErr("storage.InsertMission", err)
+}
+
+// GetMission returns one mission.
+func (s *Store) GetMission(ctx context.Context, id uuid.UUID) (*Mission, error) {
+	m, err := scanMission(s.pool.QueryRow(ctx, `SELECT `+missionCols+` FROM missions WHERE id=$1`, id))
+	if err != nil {
+		return nil, mapErr("storage.GetMission", err)
+	}
+	return m, nil
+}
+
+// ListMissions returns the newest missions first (limit capped at 200).
+func (s *Store) ListMissions(ctx context.Context, limit int) ([]Mission, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+missionCols+` FROM missions ORDER BY created_at DESC, id LIMIT $1`, limit)
+	if err != nil {
+		return nil, mapErr("storage.ListMissions", err)
+	}
+	defer rows.Close()
+	out := []Mission{}
+	for rows.Next() {
+		m, err := scanMission(rows)
+		if err != nil {
+			return nil, mapErr("storage.ListMissions", err)
+		}
+		out = append(out, *m)
+	}
+	return out, mapErr("storage.ListMissions", rows.Err())
+}
+
+// UpdateMissionUsage stores the running usage counters of a running mission.
+func (s *Store) UpdateMissionUsage(ctx context.Context, id uuid.UUID, usage map[string]any) error {
+	_, err := s.pool.Exec(ctx, `UPDATE missions SET usage=$2, updated_at=now() WHERE id=$1 AND status='running'`, id, usage)
+	return mapErr("storage.UpdateMissionUsage", err)
+}
+
+// FinishMission moves a running mission to a terminal status. It returns
+// ErrNotPending if the mission was already finished (e.g. aborted by a human).
+func (s *Store) FinishMission(ctx context.Context, id uuid.UUID, status, reason string, usage map[string]any) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE missions SET status=$2, stop_reason=$3, usage=$4, updated_at=now()
+		WHERE id=$1 AND status='running'`, id, status, reason, usage)
+	if err != nil {
+		return mapErr("storage.FinishMission", err)
+	}
+	if tag.RowsAffected() == 0 {
+		if _, err := s.GetMission(ctx, id); err != nil {
+			return err
+		}
+		return fmt.Errorf("storage.FinishMission: %w", ErrNotPending)
+	}
+	return nil
+}
+
+// InsertMissionStep records one decision.
+func (s *Store) InsertMissionStep(ctx context.Context, st *MissionStep) error {
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO mission_steps (mission_id, seq, action, inject_id, rationale, campaign_id, outcome)
+		VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, created_at`,
+		st.MissionID, st.Seq, st.Action, st.InjectID, st.Rationale, st.CampaignID, st.Outcome,
+	).Scan(&st.ID, &st.CreatedAt)
+	return mapErr("storage.InsertMissionStep", err)
+}
+
+// UpdateMissionStepOutcome sets the outcome text of a step.
+func (s *Store) UpdateMissionStepOutcome(ctx context.Context, id uuid.UUID, outcome string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE mission_steps SET outcome=$2 WHERE id=$1`, id, outcome)
+	return mapErr("storage.UpdateMissionStepOutcome", err)
+}
+
+// ListMissionSteps returns a mission's steps in order.
+func (s *Store) ListMissionSteps(ctx context.Context, missionID uuid.UUID) ([]MissionStep, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id, mission_id, seq, action, inject_id, rationale, campaign_id, outcome, created_at
+		FROM mission_steps WHERE mission_id=$1 ORDER BY seq`, missionID)
+	if err != nil {
+		return nil, mapErr("storage.ListMissionSteps", err)
+	}
+	defer rows.Close()
+	out := []MissionStep{}
+	for rows.Next() {
+		var st MissionStep
+		if err := rows.Scan(&st.ID, &st.MissionID, &st.Seq, &st.Action, &st.InjectID, &st.Rationale,
+			&st.CampaignID, &st.Outcome, &st.CreatedAt); err != nil {
+			return nil, mapErr("storage.ListMissionSteps", err)
+		}
+		out = append(out, st)
+	}
+	return out, mapErr("storage.ListMissionSteps", rows.Err())
+}
+
+// ListRunningMissions is used at startup to fail missions orphaned by a crash.
+func (s *Store) ListRunningMissions(ctx context.Context) ([]Mission, error) {
+	rows, err := s.pool.Query(ctx, `SELECT `+missionCols+` FROM missions WHERE status='running'`)
+	if err != nil {
+		return nil, mapErr("storage.ListRunningMissions", err)
+	}
+	defer rows.Close()
+	out := []Mission{}
+	for rows.Next() {
+		m, err := scanMission(rows)
+		if err != nil {
+			return nil, mapErr("storage.ListRunningMissions", err)
+		}
+		out = append(out, *m)
+	}
+	return out, mapErr("storage.ListRunningMissions", rows.Err())
+}
