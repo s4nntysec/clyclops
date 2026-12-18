@@ -1,6 +1,6 @@
 module github.com/soow-sigma/cyclops
 
-go 1.25.11
+go 1.26.0
 
 require (
 	github.com/go-resty/resty/v2 v2.17.2
@@ -8,6 +8,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/spf13/viper v1.21.0
+	golang.org/x/time v0.16.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
