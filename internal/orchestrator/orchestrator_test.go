@@ -73,12 +73,19 @@ type fakeStore struct {
 	camps  map[uuid.UUID]*storage.Campaign
 	items  map[uuid.UUID]string
 	insErr error
+	// insertHook, if set, runs at the start of InsertCampaign before the campaign
+	// becomes visible. A test uses it to widen the window between the governor's
+	// count and the insert that count is meant to include.
+	insertHook func()
 }
 
 func newStore(l *callLog) *fakeStore {
 	return &fakeStore{log: l, camps: map[uuid.UUID]*storage.Campaign{}, items: map[uuid.UUID]string{}}
 }
 func (f *fakeStore) InsertCampaign(_ context.Context, c *storage.Campaign) error {
+	if f.insertHook != nil {
+		f.insertHook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.insErr != nil {
@@ -145,6 +152,34 @@ func (f *fakeStore) UpdatePlanItemStatus(_ context.Context, id uuid.UUID, status
 	f.items[id] = status
 	return nil
 }
+
+// CountExecutions mirrors storage.Store.CountExecutions so a real governor can
+// be wired to the fake store (budget enforcement under concurrency).
+func (f *fakeStore) CountExecutions(_ context.Context, since time.Time, host string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.camps {
+		if c.Mode != ModeExecute {
+			continue
+		}
+		if dry, _ := c.Metadata["dry_run"].(bool); dry {
+			continue
+		}
+		if c.CreatedAt.Before(since) {
+			continue
+		}
+		if c.Status == StatusAborted && c.T0 == nil {
+			continue
+		}
+		if host != "" && !strings.EqualFold(c.TargetHost, host) {
+			continue
+		}
+		n++
+	}
+	return n, nil
+}
+
 func (f *fakeStore) get(id uuid.UUID) *storage.Campaign {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -269,6 +304,7 @@ func (f *fakeWriter) Generate(_ context.Context, in sigmawriter.Input) (*sigmawr
 }
 
 type fakeGate struct {
+	mu         sync.Mutex
 	log        *callLog
 	needs      func(spec catalog.InjectSpec, mode string, dry bool) bool
 	authErr    error
@@ -293,7 +329,9 @@ func (f *fakeGate) Request(_ context.Context, r approval.Request) (*storage.Appr
 		return nil, false, errors.New("cannot open approval")
 	}
 	a := &storage.Approval{ID: uuid.New(), EntityType: r.EntityType, EntityID: r.EntityID}
+	f.mu.Lock()
 	f.approvals = append(f.approvals, a.ID)
+	f.mu.Unlock()
 	return a, true, f.reqErr
 }
 func (f *fakeGate) Authorize(context.Context, string, uuid.UUID) error {
@@ -1335,5 +1373,51 @@ func TestDryRunAndMeasureAreNotCheckedAsReal(t *testing.T) {
 		if w {
 			t.Error("a dry run was checked as a real execution")
 		}
+	}
+}
+
+// TestSubmitBudgetHoldsUnderConcurrentSubmissions drives the governor's hourly
+// budget from many goroutines at once. The budget check and the insert it counts
+// must be atomic: otherwise all submissions read "budget left" before any has
+// inserted its campaign, and all slip through (a TOCTOU race).
+func TestSubmitBudgetHoldsUnderConcurrentSubmissions(t *testing.T) {
+	r := newRig(t, nil)
+	// A real governor with an hourly budget of 3, counting the fake store's
+	// campaigns. The insert sleeps a little so a campaign stays invisible to the
+	// governor's count for a while: without the lock every submit counts "0 so
+	// far" and all slip through; with it, each insert is counted before the next
+	// check runs.
+	r.st.insertHook = func() { time.Sleep(5 * time.Millisecond) }
+	r.o.d.Governor = governor.New(r.st, governor.Options{MaxPerHour: 3, Now: func() time.Time { return fixedNow }})
+
+	// "high" needs approval, so an admitted submit stays planned and never spawns
+	// a run: this isolates admission from execution.
+	const n = 12
+	var wg sync.WaitGroup
+	var admitted, refused int32
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := r.o.Submit(context.Background(),
+				SubmitRequest{InjectID: "high", TargetHost: "canary-01", Mode: ModeExecute, Actor: alice})
+			switch {
+			case err == nil:
+				atomic.AddInt32(&admitted, 1)
+			case errors.Is(err, governor.ErrRateLimited):
+				atomic.AddInt32(&refused, 1)
+			default:
+				t.Errorf("unexpected submit error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	r.o.Wait()
+
+	if admitted != 3 || refused != n-3 {
+		t.Fatalf("admitted=%d refused=%d, want 3 admitted and %d refused: the budget must hold under concurrency", admitted, refused, n-3)
+	}
+	if got := len(r.st.camps); got != 3 {
+		t.Errorf("stored %d campaigns, want exactly the 3 admitted ones", got)
 	}
 }

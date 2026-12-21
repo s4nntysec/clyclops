@@ -26,12 +26,19 @@ type fakeStore struct {
 	gaps      map[uuid.UUID][]storage.Gap
 	intents   []*storage.Intent
 	intentErr error // injected failure for InsertIntent
+
+	// insertMissionHook, if set, runs at the start of InsertMission. A test uses
+	// it to park Start inside the insert while it still holds m.mu.
+	insertMissionHook func()
 }
 
 func newStore() *fakeStore {
 	return &fakeStore{missions: map[uuid.UUID]*storage.Mission{}, campaigns: map[uuid.UUID]*storage.Campaign{}, gaps: map[uuid.UUID][]storage.Gap{}}
 }
 func (f *fakeStore) InsertMission(_ context.Context, m *storage.Mission) error {
+	if f.insertMissionHook != nil {
+		f.insertMissionHook()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m.ID, m.Status = uuid.New(), "running"
@@ -682,6 +689,80 @@ func (f *fakeStore) CancelMissionIntents(_ context.Context, mid uuid.UUID, reaso
 	}
 	return n, nil
 }
+
+// ---- Publish must not block behind Start's lock (hot-path liveness) ----
+
+// TestPublishNeverBlocksBehindStartDBInsert pins down why the waiters have their
+// own lock: Start holds m.mu across the mission insert, and Publish runs on the
+// orchestrator's hot path. If they shared a lock, a slow insert would stall
+// every progress event.
+func TestPublishNeverBlocksBehindStartDBInsert(t *testing.T) {
+	r := newRig(&scripted{decisions: []Decision{{Action: ActionStop}}}, defaultCat, Options{})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r.st.insertMissionHook = func() { close(entered); <-release }
+
+	started := make(chan struct{})
+	go func() {
+		_, _ = r.m.Start(context.Background(), req(nil))
+		close(started)
+	}()
+	<-entered // Start is now parked inside InsertMission, holding m.mu
+
+	done := make(chan struct{})
+	go func() {
+		r.m.Publish(uuid.NewString(), orchestrator.Event{})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("Publish blocked behind Start's mission insert: waiters must not share the lock Start holds across I/O")
+	}
+	close(release)
+	<-started
+	r.m.Wait()
+}
+
+// TestPublishIsRaceFreeWithConcurrentSubscribeUnsubscribe exercises Publish
+// against churning subscribers. unsubscribe rewrites the waiters slice in place,
+// so Publish must iterate over its own copy, not the stored slice. Run with -race.
+func TestPublishIsRaceFreeWithConcurrentSubscribeUnsubscribe(t *testing.T) {
+	r := newRig(&scripted{}, defaultCat, Options{})
+	id := uuid.New()
+
+	stop := make(chan struct{})
+	var pub sync.WaitGroup
+	pub.Add(1)
+	go func() {
+		defer pub.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				r.m.Publish(id.String(), orchestrator.Event{})
+			}
+		}
+	}()
+
+	var subs sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		subs.Add(1)
+		go func() {
+			defer subs.Done()
+			for j := 0; j < 1000; j++ {
+				_, unsub := r.m.subscribe(id)
+				unsub()
+			}
+		}()
+	}
+	subs.Wait()
+	close(stop)
+	pub.Wait()
+}
+
 func (f *fakeStore) intentsOf(mid uuid.UUID) []storage.Intent {
 	f.mu.Lock()
 	defer f.mu.Unlock()

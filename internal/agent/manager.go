@@ -112,6 +112,10 @@ type Manager struct {
 	mu      sync.Mutex
 	cancels map[uuid.UUID]context.CancelFunc
 	byHost  map[string]uuid.UUID
+
+	// waiters has its own lock: Publish runs on the orchestrator's hot path and
+	// must never block behind m.mu, which Start holds across a database insert.
+	wmu     sync.Mutex
 	waiters map[string][]chan struct{} // campaign id -> missions waiting for it
 }
 
@@ -143,9 +147,13 @@ func New(st Store, run Runner, cat Catalog, p Planner, au Auditor, opt Options) 
 // poll. Polling stays as the fallback if an event is ever lost. Publish never
 // blocks the orchestrator.
 func (m *Manager) Publish(campaignID string, _ orchestrator.Event) {
-	m.mu.Lock()
-	chs := m.waiters[campaignID]
-	m.mu.Unlock()
+	// Copy the waiters under the lock: unsubscribe rewrites the slice in place,
+	// so ranging over the stored slice after unlocking would race with it.
+	m.wmu.Lock()
+	src := m.waiters[campaignID]
+	chs := make([]chan struct{}, len(src))
+	copy(chs, src)
+	m.wmu.Unlock()
 	for _, ch := range chs {
 		select {
 		case ch <- struct{}{}:
@@ -158,12 +166,12 @@ func (m *Manager) Publish(campaignID string, _ orchestrator.Event) {
 func (m *Manager) subscribe(campaignID uuid.UUID) (<-chan struct{}, func()) {
 	id := campaignID.String()
 	ch := make(chan struct{}, 1)
-	m.mu.Lock()
+	m.wmu.Lock()
 	m.waiters[id] = append(m.waiters[id], ch)
-	m.mu.Unlock()
+	m.wmu.Unlock()
 	return ch, func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
+		m.wmu.Lock()
+		defer m.wmu.Unlock()
 		list := m.waiters[id]
 		for i, c := range list {
 			if c == ch {

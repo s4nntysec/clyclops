@@ -253,6 +253,11 @@ type Orchestrator struct {
 	wg   sync.WaitGroup
 	sem  chan struct{}
 
+	// admitMu serializes the governor's budget check with the insert that check
+	// counts, so concurrent submits cannot all pass a budget only one of them
+	// fits. It is independent of mu and never held across execution.
+	admitMu sync.Mutex
+
 	mu       sync.Mutex
 	hosts    map[string]chan struct{} // one slot per host: campaigns on a host run one at a time
 	cancels  map[uuid.UUID]context.CancelFunc
@@ -339,8 +344,27 @@ func (o *Orchestrator) Submit(ctx context.Context, req SubmitRequest) (*SubmitRe
 		}
 	}
 
+	// The governor's budget check and the insert it counts must be one atomic
+	// step. Otherwise concurrent submits all read "budget left" before any of
+	// them has inserted its campaign, and all are admitted (a TOCTOU race). The
+	// lock is released as soon as the campaign exists — before approval and
+	// before the campaign is started — so it never spans execution.
+	// The governor's budget check and the insert it counts must be one atomic
+	// step. Otherwise concurrent submits all read "budget left" before any of
+	// them has inserted its campaign, and all are admitted (a TOCTOU race). The
+	// lock is released as soon as the campaign exists — before approval and
+	// before the campaign is started — so it never spans execution.
+	// The governor's budget check and the insert it counts must be one atomic
+	// step. Otherwise concurrent submits all read "budget left" before any of
+	// them has inserted its campaign, and all are admitted (a TOCTOU race). The
+	// lock is released as soon as the campaign exists — before approval and
+	// before the campaign is started — so it never spans execution.
+	var admitHeld bool
 	if o.d.Governor != nil {
+		o.admitMu.Lock()
+		admitHeld = true
 		if gerr := o.d.Governor.Admit(ctx, req.TargetHost, req.Mode, req.DryRun); gerr != nil {
+			o.admitMu.Unlock()
 			if _, aerr := o.d.Audit.Log(ctx, "governor", strings.ToLower(req.TargetHost), "submit_refused", req.Actor.Username,
 				map[string]any{"inject_id": spec.ID, "reason": gerr.Error()}); aerr != nil {
 				slog.WarnContext(ctx, "orchestrator: governor audit failed", "err", aerr)
@@ -352,7 +376,11 @@ func (o *Orchestrator) Submit(ctx context.Context, req SubmitRequest) (*SubmitRe
 	c := &storage.Campaign{TechniqueID: spec.TechniqueID, InjectID: spec.ID, TargetHost: req.TargetHost,
 		TargetUser: req.TargetUser, Status: StatusPlanned, Mode: req.Mode, InitiatedBy: req.Actor.Username,
 		Metadata: map[string]any{"dry_run": req.DryRun, "approval_reason": why}}
-	if err := o.d.Store.InsertCampaign(ctx, c); err != nil {
+	err = o.d.Store.InsertCampaign(ctx, c)
+	if admitHeld {
+		o.admitMu.Unlock()
+	}
+	if err != nil {
 		return nil, fmt.Errorf("%s: store: %w", op, err)
 	}
 	o.audit(ctx, c.ID, "campaign_created", req.Actor.Username, map[string]any{
