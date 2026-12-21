@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,6 +26,8 @@ import (
 	"github.com/soow-sigma/cyclops/internal/coverage"
 	"github.com/soow-sigma/cyclops/internal/expectations"
 	"github.com/soow-sigma/cyclops/internal/gapanalyzer"
+	"github.com/soow-sigma/cyclops/internal/governor"
+	"github.com/soow-sigma/cyclops/internal/notify"
 	"github.com/soow-sigma/cyclops/internal/openaev"
 	"github.com/soow-sigma/cyclops/internal/orchestrator"
 	"github.com/soow-sigma/cyclops/internal/planner"
@@ -52,6 +55,69 @@ func main() {
 	if err := run(ctx, *cfgPath); err != nil {
 		log.Fatalf("cyclops: %v", err)
 	}
+}
+
+// soNotifier builds the webhook notifier when CYCLOPS_NOTIFY_WEBHOOK_URL is set
+// (a secret: it is never logged). CYCLOPS_NOTIFY_FORMAT: slack (default) | teams | generic.
+func soNotifier() (*notify.Notifier, error) {
+	u := strings.TrimSpace(os.Getenv("CYCLOPS_NOTIFY_WEBHOOK_URL"))
+	if u == "" {
+		return nil, nil
+	}
+	n, err := notify.New(notify.Options{URL: u, Format: strings.ToLower(strings.TrimSpace(os.Getenv("CYCLOPS_NOTIFY_FORMAT")))})
+	if err != nil {
+		return nil, fmt.Errorf("CYCLOPS_NOTIFY_WEBHOOK_URL: %w", err)
+	}
+	log.Printf("cyclops: webhook notifications enabled")
+	return n, nil
+}
+
+// lateWake forwards campaign events to the mission manager once it exists.
+type lateWake struct{ p atomic.Pointer[agent.Manager] }
+
+func (w *lateWake) set(m *agent.Manager) { w.p.Store(m) }
+func (w *lateWake) Publish(id string, e orchestrator.Event) {
+	if m := w.p.Load(); m != nil {
+		m.Publish(id, e)
+	}
+}
+
+// soGovernor builds the SOC noise governor. Real executions are limited per hour
+// (CYCLOPS_GOVERNOR_MAX_PER_HOUR default 30, CYCLOPS_GOVERNOR_MAX_PER_HOST_PER_HOUR default 6; 0 disables a
+// limit) and, when CYCLOPS_GOVERNOR_WINDOWS is set, only inside the agreed windows, e.g.
+// "mon-fri 09:00-17:00; sat 10:00-12:00" in CYCLOPS_GOVERNOR_TZ (IANA name, default UTC).
+func soGovernor(st *storage.Store) (*governor.Governor, error) {
+	opt := governor.Options{MaxPerHour: envInt("CYCLOPS_GOVERNOR_MAX_PER_HOUR", 30),
+		MaxPerHostPerHour: envInt("CYCLOPS_GOVERNOR_MAX_PER_HOST_PER_HOUR", 6)}
+	if tz := strings.TrimSpace(os.Getenv("CYCLOPS_GOVERNOR_TZ")); tz != "" {
+		loc, err := time.LoadLocation(tz)
+		if err != nil {
+			return nil, fmt.Errorf("CYCLOPS_GOVERNOR_TZ: %w", err)
+		}
+		opt.Location = loc
+	}
+	if spec := os.Getenv("CYCLOPS_GOVERNOR_WINDOWS"); strings.TrimSpace(spec) != "" {
+		w, err := governor.ParseWindows(spec)
+		if err != nil {
+			return nil, fmt.Errorf("CYCLOPS_GOVERNOR_WINDOWS: %w", err)
+		}
+		opt.Windows = w
+	}
+	return governor.New(st, opt), nil
+}
+
+// envInt reads a non-negative integer, falling back to def when unset or invalid.
+func envInt(name string, def int) int {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		log.Printf("cyclops: ignoring %s=%q (want a non-negative integer)", name, v)
+		return def
+	}
+	return n
 }
 
 // envList reads a comma-separated list; blanks are dropped.
@@ -143,7 +209,12 @@ func run(ctx context.Context, cfgPath string) error {
 	}
 	defer st.Close()
 
-	audit := auditlog.New(st)
+	// Optional SOC channel notifications (CYCLOPS_NOTIFY_WEBHOOK_URL), hooked on the audit log.
+	notifier, err := soNotifier()
+	if err != nil {
+		return err
+	}
+	audit := notify.Auditor{Logger: auditlog.New(st), N: notifier}
 	siemClient := siem.New(cfg.SIEM)
 	oaev := openaev.New(cfg.OpenAEV, cfg.Scope, openaev.WithContractResolver(func(id string) (string, bool) {
 		spec, err := cat.Get(id)
@@ -204,8 +275,14 @@ func run(ctx context.Context, cfgPath string) error {
 	if err != nil {
 		return err
 	}
+	wake := &lateWake{} // missions are built after the orchestrator they run campaigns on
+	gov, err := soGovernor(st)
+	if err != nil {
+		return err
+	}
 	deps := orchestrator.Dependencies{Catalog: cat, Store: st, OpenAEV: oaev, Correlator: corr,
-		Analyzer: gaps, Writer: writer, Gate: gate, Audit: audit, Publisher: srv.Broker(), Coverage: front}
+		Analyzer: gaps, Writer: writer, Gate: gate, Audit: audit, Publisher: orchestrator.MultiPublisher(srv.Broker(), wake), Coverage: front}
+	deps.Governor = gov
 	if reporter != nil { // a typed-nil *Reporter must never reach the interface
 		deps.Expectations = reporter
 	}
@@ -230,6 +307,7 @@ func run(ctx context.Context, cfgPath string) error {
 	} else if n > 0 {
 		log.Printf("cyclops: marked %d orphaned mission(s) as error", n)
 	}
+	wake.set(missions)
 	log.Printf("cyclops: mission planner: %s", missionPlanner.Name())
 
 	// Retest loop: once a Sigma rule is promoted, the same inject is measured again after a deploy delay.
@@ -271,6 +349,11 @@ func run(ctx context.Context, cfgPath string) error {
 
 	cancelJ()
 	<-done
+	if notifier != nil {
+		nctx, ncancel := context.WithTimeout(context.Background(), 5*time.Second)
+		notifier.Close(nctx)
+		ncancel()
+	}
 	<-retestDone
 	sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()

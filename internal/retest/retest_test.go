@@ -13,6 +13,7 @@ import (
 
 	"github.com/soow-sigma/cyclops/internal/auditlog"
 	"github.com/soow-sigma/cyclops/internal/catalog"
+	"github.com/soow-sigma/cyclops/internal/governor"
 	"github.com/soow-sigma/cyclops/internal/orchestrator"
 	"github.com/soow-sigma/cyclops/internal/storage"
 )
@@ -455,5 +456,21 @@ func TestRetestOrphanedBeforeLinkIsNeverRerun(t *testing.T) {
 	g.r.Tick(ctx)
 	if x := g.only(t); x.Status != "error" || len(g.run.submits) != 0 {
 		t.Errorf("%+v submits=%d", x, len(g.run.submits))
+	}
+}
+
+func TestGovernorRefusalPostponesWithoutConsumingAnAttempt(t *testing.T) {
+	for _, gerr := range []error{governor.ErrRateLimited, governor.ErrOutsideWindow} {
+		g := newRig(Options{DeployDelay: time.Minute, BusyWait: 10 * time.Minute, MaxAttempts: 1})
+		g.cand("psh")
+		ctx := context.Background()
+		g.r.Sync(ctx)
+		g.t = g.t.Add(time.Hour)
+		g.run.err = fmt.Errorf("orchestrator.Submit: %w (now Sat 03:00)", gerr)
+		g.r.Launch(ctx)
+		x := g.only(t)
+		if x.Status != "pending" || x.Attempts != 0 || !x.NotBefore.Equal(g.t.Add(30*time.Minute)) {
+			t.Errorf("%v: %+v", gerr, x)
+		}
 	}
 }

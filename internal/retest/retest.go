@@ -26,6 +26,7 @@ import (
 
 	"github.com/soow-sigma/cyclops/internal/auditlog"
 	"github.com/soow-sigma/cyclops/internal/catalog"
+	"github.com/soow-sigma/cyclops/internal/governor"
 	"github.com/soow-sigma/cyclops/internal/orchestrator"
 	"github.com/soow-sigma/cyclops/internal/storage"
 )
@@ -199,6 +200,11 @@ func (r *Retester) launchOne(ctx context.Context, t storage.Retest) bool {
 	}
 	res, err := r.run.Submit(ctx, orchestrator.SubmitRequest{InjectID: t.InjectID, TargetHost: t.TargetHost, Mode: t.Mode, Actor: r.actor})
 	if err != nil {
+		if errors.Is(err, governor.ErrRateLimited) || errors.Is(err, governor.ErrOutsideWindow) {
+			nb := r.now().Add(r.opt.BusyWait * 3) // the SOC limit or window, not a measurement attempt
+			r.settle(bg, t, storage.RetestUpdate{Status: "pending", NotBefore: &nb, Note: clip(err.Error(), 200), Refund: true})
+			return false
+		}
 		if errors.Is(err, orchestrator.ErrHostBusy) { // a busy host is not a measurement attempt
 			nb := r.now().Add(r.opt.BusyWait)
 			r.settle(bg, t, storage.RetestUpdate{Status: "pending", NotBefore: &nb, Note: "host busy", Refund: true})

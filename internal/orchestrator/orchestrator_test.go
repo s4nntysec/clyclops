@@ -19,6 +19,7 @@ import (
 	"github.com/soow-sigma/cyclops/internal/config"
 	"github.com/soow-sigma/cyclops/internal/correlator"
 	"github.com/soow-sigma/cyclops/internal/gapanalyzer"
+	"github.com/soow-sigma/cyclops/internal/governor"
 	"github.com/soow-sigma/cyclops/internal/openaev"
 	"github.com/soow-sigma/cyclops/internal/sigmawriter"
 	"github.com/soow-sigma/cyclops/internal/storage"
@@ -364,6 +365,7 @@ type rig struct {
 	pub     *fakePub
 	cov     *fakeCoverage
 	exp     *fakeExpectations
+	gov     *fakeGovernor
 	sleeps  []time.Duration
 	smu     sync.Mutex
 	sleepFn func(ctx context.Context, d time.Duration) error
@@ -384,6 +386,7 @@ func newRig(t *testing.T, mut func(*Options)) *rig {
 		an: &fakeAnalyzer{log: l}, wr: &fakeWriter{log: l}, gate: &fakeGate{log: l}, au: &fakeAudit{}, pub: &fakePub{}}
 	r.cov = &fakeCoverage{st: r.st}
 	r.exp = &fakeExpectations{}
+	r.gov = &fakeGovernor{}
 	opt := Options{Scope: config.ScopeConfig{CanaryHosts: []string{"canary-01", "canary-02"}, CanaryUsers: []string{"synthetic-01"}},
 		Now: func() time.Time { return fixedNow },
 		Sleep: func(ctx context.Context, d time.Duration) error {
@@ -401,7 +404,7 @@ func newRig(t *testing.T, mut func(*Options)) *rig {
 		mut(&opt)
 	}
 	r.o = New(Dependencies{Catalog: cat, Store: r.st, OpenAEV: r.oa, Correlator: r.co, Analyzer: r.an, Writer: r.wr,
-		Gate: r.gate, Audit: r.au, Publisher: r.pub, Coverage: r.cov, Expectations: r.exp}, opt)
+		Gate: r.gate, Audit: r.au, Publisher: r.pub, Coverage: r.cov, Expectations: r.exp, Governor: r.gov}, opt)
 	t.Cleanup(func() { _ = r.o.Shutdown(context.Background()) })
 	return r
 }
@@ -1259,5 +1262,78 @@ func TestNothingIsReportedWithoutAnAtomicTestingOrAVerdict(t *testing.T) {
 	r3.o.Wait()
 	if len(r.exp.ids)+len(r2.exp.ids)+len(r3.exp.ids) != 0 {
 		t.Errorf("reported %v %v %v", r.exp.ids, r2.exp.ids, r3.exp.ids)
+	}
+}
+
+// ---- SOC governor ----
+
+type fakeGovernor struct {
+	mu       sync.Mutex
+	admitErr error
+	winErr   error
+	admits   []string
+	windows  []bool
+}
+
+func (f *fakeGovernor) Admit(_ context.Context, host, mode string, dry bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.admits = append(f.admits, fmt.Sprintf("%s/%s/%v", host, mode, dry))
+	return f.admitErr
+}
+func (f *fakeGovernor) CheckWindow(real bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windows = append(f.windows, real)
+	return f.winErr
+}
+
+func TestGovernorRefusalCreatesNoCampaignAndIsAudited(t *testing.T) {
+	r := newRig(t, nil)
+	r.gov.admitErr = fmt.Errorf("%w: 30 of 30", governor.ErrRateLimited)
+	err := r.submitErr(SubmitRequest{InjectID: "low", TargetHost: "canary-01", Mode: ModeExecute, Actor: alice})
+	if !errors.Is(err, governor.ErrRateLimited) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(r.st.camps) != 0 || len(r.oa.fires) != 0 {
+		t.Errorf("a refused submission left state: campaigns=%d fired=%d", len(r.st.camps), len(r.oa.fires))
+	}
+	if !r.au.has("submit_refused") {
+		t.Errorf("refusal not audited: %v", r.au.entries)
+	}
+	if len(r.gov.admits) != 1 || r.gov.admits[0] != "canary-01/execute/false" {
+		t.Errorf("admits = %v", r.gov.admits)
+	}
+}
+
+func TestWindowIsCheckedAgainBeforeStartingAndCampaignStaysPlanned(t *testing.T) {
+	r := newRig(t, nil)
+	r.gate.needs = func(catalog.InjectSpec, string, bool) bool { return true } // the decision can come much later
+	res := r.submit(t, func(q *SubmitRequest) { q.InjectID = "high" })
+	r.gov.winErr = fmt.Errorf("%w (now Sat 03:00 UTC)", governor.ErrOutsideWindow)
+	err := r.o.Run(context.Background(), res.Campaign.ID)
+	if !errors.Is(err, governor.ErrOutsideWindow) {
+		t.Fatalf("Run err = %v", err)
+	}
+	if c := r.st.get(res.Campaign.ID); c.Status != StatusPlanned || len(r.oa.fires) != 0 {
+		t.Errorf("status=%s fired=%d: a campaign outside the window must wait, untouched", c.Status, len(r.oa.fires))
+	}
+	r.gov.winErr = nil
+	if err := r.o.Run(context.Background(), res.Campaign.ID); err != nil {
+		t.Fatalf("inside the window it must run: %v", err)
+	}
+	if last := r.gov.windows[len(r.gov.windows)-1]; !last {
+		t.Error("a real execution must be checked as real")
+	}
+}
+
+func TestDryRunAndMeasureAreNotCheckedAsReal(t *testing.T) {
+	r := newRig(t, nil)
+	r.submit(t, func(q *SubmitRequest) { q.DryRun = true })
+	r.o.Wait()
+	for _, w := range r.gov.windows {
+		if w {
+			t.Error("a dry run was checked as a real execution")
+		}
 	}
 }

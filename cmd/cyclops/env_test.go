@@ -35,3 +35,20 @@ func TestReporterIsOffUnlessAnIDIsConfigured(t *testing.T) {
 		t.Error("unsupported answer type accepted")
 	}
 }
+
+func TestEnvInt(t *testing.T) {
+	t.Setenv("X_INT", "7")
+	if envInt("X_INT", 30) != 7 || envInt("X_UNSET_INT", 30) != 30 {
+		t.Error("envInt basics")
+	}
+	t.Setenv("X_INT", "0")
+	if envInt("X_INT", 30) != 0 {
+		t.Error("0 must be accepted: it disables a limit")
+	}
+	for _, bad := range []string{"-1", "abc", "1.5"} {
+		t.Setenv("X_INT", bad)
+		if envInt("X_INT", 30) != 30 {
+			t.Errorf("%q must fall back to the default", bad)
+		}
+	}
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/soow-sigma/cyclops/internal/auditlog"
 	"github.com/soow-sigma/cyclops/internal/catalog"
 	"github.com/soow-sigma/cyclops/internal/config"
+	"github.com/soow-sigma/cyclops/internal/governor"
 	"github.com/soow-sigma/cyclops/internal/orchestrator"
 	"github.com/soow-sigma/cyclops/internal/planner"
 	"github.com/soow-sigma/cyclops/internal/scoreboard"
@@ -124,6 +125,7 @@ func Register(s *server.Server, d Deps) {
 	if d.Retests != nil {
 		s.MountAPI("/retests", a.retestsRouter())
 	}
+	s.MountAPI("/report", a.reportRouter())
 	s.MountAPI("/approvals", a.approvalsRouter())
 	s.MountAPI("/sigma", a.sigmaRouter())
 	s.MountAPI("/scoreboard", a.scoreboardRouter())
@@ -179,6 +181,8 @@ func fail(w http.ResponseWriter, r *http.Request, err error) {
 		{orchestrator.ErrUnknownInject, http.StatusNotFound, "unknown inject"},
 		{orchestrator.ErrNotApproved, http.StatusUnprocessableEntity, "inject is not approved in the catalog"},
 		{orchestrator.ErrInvalidMode, http.StatusBadRequest, "mode must be measure or execute"},
+		{governor.ErrRateLimited, http.StatusTooManyRequests, "SOC noise limit reached for this hour; try again later"},
+		{governor.ErrOutsideWindow, http.StatusConflict, "outside the agreed execution window"},
 		{orchestrator.ErrHostBusy, http.StatusConflict, "another campaign is already running on this host"},
 		{orchestrator.ErrNotAbortable, http.StatusConflict, "campaign already finished"},
 		{orchestrator.ErrNotPlanned, http.StatusConflict, "campaign is not planned"},

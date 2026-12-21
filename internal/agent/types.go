@@ -97,6 +97,7 @@ type StepRecord struct {
 	Technique string   `json:"technique_id"`
 	Outcome   string   `json:"outcome"` // detected|partial|miss|inconclusive|dry_run|error|skipped
 	GapTypes  []string `json:"gap_types,omitempty"`
+	Why       string   `json:"-"` // internal: why a step was refused (never sent to the planner)
 }
 
 // State is the planner's whole view of the mission.

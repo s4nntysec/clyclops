@@ -21,7 +21,9 @@ export default function Dashboard() {
   const s = sum.data
   return (
     <div className="space-y-4">
-      <PageHeader title={t('nav.dashboard')} />
+      <PageHeader title={t('nav.dashboard')}>
+        <a className="text-sm underline text-muted-foreground hover:text-foreground" href="/api/v1/report?days=30" download>Download report (Markdown)</a>
+      </PageHeader>
       <div className="grid gap-4 md:grid-cols-4">
         <Card title="Detection rate (30d)">
           <div className="flex flex-col items-center"><RateGauge rate={s.detection_rate} />

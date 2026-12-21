@@ -201,3 +201,36 @@ func TestConcurrentClaimsNeverShareARetest(t *testing.T) {
 		}
 	}
 }
+
+func TestCountExecutionsOnlyCountsNoisyRuns(t *testing.T) {
+	s, ctx := newStore(t), context.Background()
+	mk := func(host, mode string, dry bool, status string, started bool) {
+		c := &Campaign{TechniqueID: "T1", InjectID: "psh", TargetHost: host, Status: "planned", Mode: mode, InitiatedBy: "a", Metadata: map[string]any{"dry_run": dry}}
+		if err := s.InsertCampaign(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		if started {
+			now := time.Now()
+			_ = s.UpdateCampaignStatus(ctx, c.ID, "running", CampaignUpdate{T0: &now})
+		}
+		if status != "planned" {
+			_ = s.UpdateCampaignStatus(ctx, c.ID, status, CampaignUpdate{})
+		}
+	}
+	mk("canary-01", "execute", false, "planned", false)  // waiting for approval: counts (it will make noise)
+	mk("Canary-01", "execute", false, "completed", true) // counts, host match is case-insensitive
+	mk("canary-02", "execute", false, "error", true)     // started then failed: may have fired, counts
+	mk("canary-01", "execute", true, "completed", true)  // dry run
+	mk("canary-01", "measure", false, "completed", true) // measure mode
+	mk("canary-01", "execute", false, "aborted", false)  // aborted before it started: no noise
+	since := time.Now().Add(-time.Hour)
+	if n, err := s.CountExecutions(ctx, since, ""); err != nil || n != 3 {
+		t.Errorf("all hosts = %d, %v", n, err)
+	}
+	if n, _ := s.CountExecutions(ctx, since, "CANARY-01"); n != 2 {
+		t.Errorf("canary-01 = %d", n)
+	}
+	if n, _ := s.CountExecutions(ctx, time.Now().Add(time.Minute), ""); n != 0 {
+		t.Errorf("future window = %d", n)
+	}
+}

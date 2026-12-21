@@ -3,11 +3,14 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/soow-sigma/cyclops/internal/governor"
 	"github.com/soow-sigma/cyclops/internal/orchestrator"
 	"github.com/soow-sigma/cyclops/internal/storage"
 )
@@ -173,4 +176,90 @@ func (a *fakeAudit) has(action string) bool {
 		}
 	}
 	return false
+}
+
+// A governor refusal ends the mission as exhausted (it does not burn the failure
+// budget retrying), cancels the intent and runs nothing.
+func TestSOCGovernorRefusalEndsTheMissionCleanly(t *testing.T) {
+	pl := &scripted{decisions: []Decision{{Action: ActionRun, InjectID: "psh"}, {Action: ActionRun, InjectID: "whoami"}}}
+	r := newRig(pl, defaultCat, Options{})
+	r.run.submitErr = fmt.Errorf("orchestrator.Submit: %w: 6 of 6 on canary-01 in the last hour", governor.ErrRateLimited)
+	mis, _ := r.m.Start(context.Background(), req(func(s *StartRequest) { s.Budget.MaxFailures = 5 }))
+	m := final(t, r, mis.ID)
+	if m.Status != StatusExhausted || m.StopReason == nil || !strings.Contains(*m.StopReason, "SOC execution limit") || pl.calls != 1 {
+		t.Fatalf("status=%s reason=%v calls=%d", m.Status, m.StopReason, pl.calls)
+	}
+	in := r.st.intentsOf(mis.ID)
+	if len(in) != 1 || in[0].Status != "cancelled" {
+		t.Errorf("intents = %+v", in)
+	}
+	if num(m.Usage["consecutive_failures"]) != 0 {
+		t.Errorf("a refusal must not count as a failure: %v", m.Usage)
+	}
+}
+
+// With a poll interval of an hour, only an event can end the wait in time: the
+// planner reacts to the campaign's end instead of waiting for the next poll.
+func TestMissionWakesOnCampaignEventsNotOnPolling(t *testing.T) {
+	r := newRig(&scripted{}, defaultCat, Options{PollInterval: time.Hour})
+	id := uuid.New()
+	r.st.mu.Lock()
+	r.st.campaigns[id] = &storage.Campaign{ID: id, Status: "running", InjectID: "psh", TargetHost: "canary-01"}
+	r.st.mu.Unlock()
+
+	type res struct {
+		c   *storage.Campaign
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		c, err := r.m.waitCampaign(context.Background(), id, orchestrator.Actor{Username: "agent:x"})
+		done <- res{c, err}
+	}()
+
+	// events of OTHER campaigns, and non-terminal events of this one, only cause a harmless re-read
+	r.m.Publish(uuid.NewString(), orchestrator.Event{Type: "status"})
+	r.m.Publish(id.String(), orchestrator.Event{Type: "status"})
+	select {
+	case <-done:
+		t.Fatal("returned before the campaign ended")
+	case <-time.After(100 * time.Millisecond):
+	}
+	r.st.mu.Lock()
+	r.st.campaigns[id].Status = "completed"
+	r.st.mu.Unlock()
+	r.m.Publish(id.String(), orchestrator.Event{Type: "done"})
+	select {
+	case got := <-done:
+		if got.err != nil || got.c.Status != "completed" {
+			t.Fatalf("%+v", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the mission did not wake on the event (it would have waited an hour)")
+	}
+	r.m.mu.Lock()
+	left := len(r.m.waiters)
+	r.m.mu.Unlock()
+	if left != 0 {
+		t.Errorf("%d waiter(s) leaked", left)
+	}
+}
+
+func TestPublishNeverBlocksOnABusyWaiter(t *testing.T) {
+	r := newRig(&scripted{}, defaultCat, Options{})
+	id := uuid.New()
+	_, unsub := r.m.subscribe(id)
+	defer unsub()
+	stop := make(chan struct{})
+	go func() {
+		for i := 0; i < 1000; i++ { // nobody drains the channel
+			r.m.Publish(id.String(), orchestrator.Event{Type: "status"})
+		}
+		close(stop)
+	}()
+	select {
+	case <-stop:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Publish blocked the orchestrator")
+	}
 }

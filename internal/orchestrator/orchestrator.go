@@ -136,6 +136,13 @@ type Expectations interface {
 	Report(ctx context.Context, atomicTestingID string, v *storage.Verdict) (int, error)
 }
 
+// Governor protects the SOC from noise (*governor.Governor): real executions are
+// admitted only inside the agreed windows and under an hourly budget. Optional.
+type Governor interface {
+	Admit(ctx context.Context, host, mode string, dryRun bool) error
+	CheckWindow(real bool) error
+}
+
 // Auditor records audit entries (*auditlog.Logger).
 type Auditor interface {
 	Log(ctx context.Context, entityType, entityID, action, actor string,
@@ -153,6 +160,26 @@ type Event struct {
 // orchestrator without an import cycle.
 type Publisher interface {
 	Publish(campaignID string, e Event)
+}
+
+// multiPublisher fans one event out to several publishers.
+type multiPublisher []Publisher
+
+func (m multiPublisher) Publish(id string, e Event) {
+	for _, p := range m {
+		p.Publish(id, e)
+	}
+}
+
+// MultiPublisher delivers each event to every non-nil publisher (SSE broker, mission wake-ups).
+func MultiPublisher(ps ...Publisher) Publisher {
+	var out multiPublisher
+	for _, p := range ps {
+		if p != nil {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // ---- configuration ----
@@ -189,6 +216,8 @@ type Dependencies struct {
 	Coverage   Coverage  // optional: the frontier is updated when set
 	// Expectations (optional): verdicts of executed campaigns are answered in OpenAEV.
 	Expectations Expectations
+	// Governor (optional): the SOC noise limits for real executions.
+	Governor Governor
 }
 
 // Actor is the authenticated user behind a request.
@@ -307,6 +336,16 @@ func (o *Orchestrator) Submit(ctx context.Context, req SubmitRequest) (*SubmitRe
 			return nil, fmt.Errorf("%s: %w", op, err)
 		} else if busy {
 			return nil, fmt.Errorf("%s: %w: %q", op, ErrHostBusy, req.TargetHost)
+		}
+	}
+
+	if o.d.Governor != nil {
+		if gerr := o.d.Governor.Admit(ctx, req.TargetHost, req.Mode, req.DryRun); gerr != nil {
+			if _, aerr := o.d.Audit.Log(ctx, "governor", strings.ToLower(req.TargetHost), "submit_refused", req.Actor.Username,
+				map[string]any{"inject_id": spec.ID, "reason": gerr.Error()}); aerr != nil {
+				slog.WarnContext(ctx, "orchestrator: governor audit failed", "err", aerr)
+			}
+			return nil, fmt.Errorf("%s: %w", op, gerr)
 		}
 	}
 
@@ -471,6 +510,14 @@ func (o *Orchestrator) Run(ctx context.Context, id uuid.UUID) (err error) {
 		// Record who authorized it (traceability); Authorize above is the gate.
 		if _, a, cerr := o.d.Gate.Check(ctx, approval.EntityCampaign, id); cerr == nil && a != nil && a.DecidedBy != nil {
 			authorizedBy = a.DecidedBy
+		}
+	}
+
+	// The window is checked again here: an approval can arrive hours after the
+	// submission, outside the window the SOC agreed to. The campaign stays planned.
+	if o.d.Governor != nil {
+		if gerr := o.d.Governor.CheckWindow(!dryRun && c.Mode == ModeExecute); gerr != nil {
+			return fmt.Errorf("%s: %w", op, gerr)
 		}
 	}
 

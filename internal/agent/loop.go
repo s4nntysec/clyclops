@@ -10,9 +10,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/soow-sigma/cyclops/internal/governor"
 	"github.com/soow-sigma/cyclops/internal/orchestrator"
 	"github.com/soow-sigma/cyclops/internal/storage"
 )
+
+// outcomeThrottled marks a step the SOC governor refused before anything started.
+const outcomeThrottled = "throttled"
 
 var blastRank = map[string]int{"low": 1, "medium": 2, "high": 3}
 
@@ -280,6 +284,14 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 		}
 
 		rec := m.runStep(ctx, mis, actor, seq, *pick, d.Rationale, claimed.ID)
+		if rec.Outcome == outcomeThrottled {
+			// The SOC noise limit or window refused the run: nothing started, so the
+			// intent is cancelled and the mission ends instead of hammering the governor.
+			_ = m.st.FinishIntent(bg, claimed.ID, "cancelled", outcomeThrottled)
+			m.recordStop(ctx, mis, seq, rec.Why)
+			finish(StatusExhausted, "SOC execution limit: "+truncate(rec.Why, 160))
+			return
+		}
 		status := "done"
 		if rec.Outcome == "error" || rec.Outcome == "skipped" {
 			status = "failed"
@@ -324,6 +336,10 @@ func (m *Manager) runStep(ctx context.Context, mis *storage.Mission, actor orche
 	res, err := m.run.Submit(ctx, orchestrator.SubmitRequest{InjectID: c.ID, TargetHost: mis.TargetHost, Mode: mis.Mode,
 		DryRun: mis.DryRun, Actor: actor})
 	if err != nil {
+		if errors.Is(err, governor.ErrRateLimited) || errors.Is(err, governor.ErrOutsideWindow) {
+			rec.Outcome, rec.Why = outcomeThrottled, err.Error()
+			return rec // no step row: nothing was decided to run; the caller records the stop
+		}
 		out := "error: " + truncate(err.Error(), 200)
 		step.Outcome = &out
 		_ = m.st.InsertMissionStep(bg, step)
@@ -376,6 +392,8 @@ var errApprovalTimeout = errors.New("agent: campaign did not finish in time (wai
 func (m *Manager) waitCampaign(ctx context.Context, cid uuid.UUID, actor orchestrator.Actor) (*storage.Campaign, error) {
 	deadline := time.NewTimer(m.opt.CampaignTimeout)
 	defer deadline.Stop()
+	wake, unsubscribe := m.subscribe(cid) // registered before the first read: no event can slip through
+	defer unsubscribe()
 	tick := time.NewTicker(m.opt.PollInterval)
 	defer tick.Stop()
 	abort := func() {
@@ -406,6 +424,7 @@ func (m *Manager) waitCampaign(ctx context.Context, cid uuid.UUID, actor orchest
 			abort()
 			return nil, errApprovalTimeout
 		case <-tick.C:
+		case <-wake:
 		}
 	}
 }

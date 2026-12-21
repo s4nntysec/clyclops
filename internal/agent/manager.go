@@ -112,6 +112,7 @@ type Manager struct {
 	mu      sync.Mutex
 	cancels map[uuid.UUID]context.CancelFunc
 	byHost  map[string]uuid.UUID
+	waiters map[string][]chan struct{} // campaign id -> missions waiting for it
 }
 
 // New builds a Manager. au may be nil.
@@ -133,7 +134,49 @@ func New(st Store, run Runner, cat Catalog, p Planner, au Auditor, opt Options) 
 	}
 	base, stop := context.WithCancel(context.Background())
 	return &Manager{st: st, run: run, cat: cat, planner: p, au: au, opt: opt, base: base, stop: stop,
-		cancels: map[uuid.UUID]context.CancelFunc{}, byHost: map[string]uuid.UUID{}}
+		cancels: map[uuid.UUID]context.CancelFunc{}, byHost: map[string]uuid.UUID{}, waiters: map[string][]chan struct{}{}}
+}
+
+// Publish makes the Manager an orchestrator.Publisher: any progress event of a
+// campaign a mission waits for wakes that mission at once, so the planner
+// reacts to a verdict or an approval decision instead of waiting for the next
+// poll. Polling stays as the fallback if an event is ever lost. Publish never
+// blocks the orchestrator.
+func (m *Manager) Publish(campaignID string, _ orchestrator.Event) {
+	m.mu.Lock()
+	chs := m.waiters[campaignID]
+	m.mu.Unlock()
+	for _, ch := range chs {
+		select {
+		case ch <- struct{}{}:
+		default: // a wake-up is already pending
+		}
+	}
+}
+
+// subscribe registers a waiter for a campaign's events; call the returned func to unregister.
+func (m *Manager) subscribe(campaignID uuid.UUID) (<-chan struct{}, func()) {
+	id := campaignID.String()
+	ch := make(chan struct{}, 1)
+	m.mu.Lock()
+	m.waiters[id] = append(m.waiters[id], ch)
+	m.mu.Unlock()
+	return ch, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		list := m.waiters[id]
+		for i, c := range list {
+			if c == ch {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(m.waiters, id)
+		} else {
+			m.waiters[id] = list
+		}
+	}
 }
 
 // Wait blocks until every mission goroutine has ended (tests, shutdown).

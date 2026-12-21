@@ -18,6 +18,7 @@ import (
 	"github.com/soow-sigma/cyclops/internal/auditlog"
 	"github.com/soow-sigma/cyclops/internal/catalog"
 	"github.com/soow-sigma/cyclops/internal/config"
+	"github.com/soow-sigma/cyclops/internal/governor"
 	"github.com/soow-sigma/cyclops/internal/orchestrator"
 	"github.com/soow-sigma/cyclops/internal/planner"
 	"github.com/soow-sigma/cyclops/internal/scoreboard"
@@ -413,7 +414,7 @@ func TestCreateCampaignErrorMapping(t *testing.T) {
 	r := newRig(t)
 	for err, code := range map[error]int{
 		orchestrator.ErrOutOfScope: 403, orchestrator.ErrUnknownInject: 404, orchestrator.ErrNotApproved: 422,
-		orchestrator.ErrInvalidMode: 400, orchestrator.ErrHostBusy: 409,
+		orchestrator.ErrInvalidMode: 400, orchestrator.ErrHostBusy: 409, governor.ErrRateLimited: 429, governor.ErrOutsideWindow: 409,
 		errors.New("pq: password authentication failed for user cyclops"): 500,
 	} {
 		e := err
