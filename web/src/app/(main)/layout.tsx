@@ -2,7 +2,8 @@
 import Link from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { useEffect, useRef, useState } from 'react'
-import { Activity, Bot, FlaskConical, ClipboardCheck, Eye, FileCode2, Grid3x3, LayoutDashboard, LogOut, Menu, Radar, RefreshCw, ScrollText, Settings, ShieldAlert, X } from 'lucide-react'
+import { Activity, Bot, FlaskConical, ClipboardCheck, FileCode2, Grid3x3, LayoutDashboard, LogOut, Menu, Radar, RefreshCw, ScrollText, Settings, ShieldAlert, X } from 'lucide-react'
+import { LogoTile } from '@/components/logo'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, APIError } from '@/lib/api'
 import { UserCtx } from '@/lib/user'
@@ -19,8 +20,11 @@ const NAV = [
 function Brand() {
   return (
     <div className="flex items-center gap-2.5">
-      <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-primary to-accent shadow shadow-primary/40"><Eye className="h-4 w-4 text-white" aria-hidden /></div>
-      <span className="text-lg font-semibold tracking-tight">CyclOps</span>
+      <LogoTile className="h-9 w-9" mark="h-5 w-5" />
+      <span className="flex flex-col leading-none">
+        <span className="text-[0.6rem] font-semibold uppercase tracking-[0.22em] text-muted-foreground">Soow Sigma</span>
+        <span className="font-display text-lg font-semibold tracking-tight">CyclOps</span>
+      </span>
     </div>
   )
 }
