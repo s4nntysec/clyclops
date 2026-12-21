@@ -21,6 +21,7 @@ type fakeMissions struct {
 	aborted  []uuid.UUID
 	m        map[uuid.UUID]*storage.Mission
 	steps    []storage.MissionStep
+	intents  []storage.Intent
 }
 
 func newFakeMissions() *fakeMissions { return &fakeMissions{m: map[uuid.UUID]*storage.Mission{}} }
@@ -50,6 +51,9 @@ func (f *fakeMissions) ListMissions(context.Context, int) ([]storage.Mission, er
 		out = append(out, *m)
 	}
 	return out, nil
+}
+func (f *fakeMissions) ListIntents(context.Context, uuid.UUID) ([]storage.Intent, error) {
+	return f.intents, nil
 }
 func (f *fakeMissions) ListMissionSteps(context.Context, uuid.UUID) ([]storage.MissionStep, error) {
 	return f.steps, nil
@@ -106,6 +110,7 @@ func TestMissionsReadAndAbort(t *testing.T) {
 	r.miss.m[m.ID] = m
 	inj, out := "psh", "miss"
 	r.miss.steps = []storage.MissionStep{{Seq: 1, Action: "run", InjectID: &inj, Outcome: &out, Rationale: "r"}}
+	r.miss.intents = []storage.Intent{{Seq: 1, InjectID: "psh", Status: "done", Outcome: &out}}
 	rec := r.do("rev", "GET", "/api/v1/missions", "")
 	want(t, rec, 200)
 	if items := decode(t, rec)["items"].([]any); len(items) != 1 {
@@ -116,6 +121,9 @@ func TestMissionsReadAndAbort(t *testing.T) {
 	d := decode(t, rec)
 	if steps := d["steps"].([]any); len(steps) != 1 || steps[0].(map[string]any)["outcome"] != "miss" {
 		t.Errorf("detail = %v", d)
+	}
+	if ins := d["intents"].([]any); len(ins) != 1 || ins[0].(map[string]any)["status"] != "done" || ins[0].(map[string]any)["inject_id"] != "psh" {
+		t.Errorf("intents = %v", d["intents"])
 	}
 	if d["mission"].(map[string]any)["budget"] == nil {
 		t.Error("budget must never be null")
@@ -149,7 +157,8 @@ func TestMissionGraphLinksStepVerdictGapAndSigmaWithSanitisedEvidence(t *testing
 		evs = append(evs, map[string]any{"event_id": "4104", "event_type": "Win", "host": "canary-01", "timestamp": "2026-12-18T12:00:00Z", "raw": "SECRET-RAW-BODY password=hunter2"})
 	}
 	r.st.verdict = &storage.Verdict{ID: uuid.New(), Verdict: "partial", TargetHost: "canary-01", SIEMQuery: "<Reports/>", EventsFound: evs,
-		EventsExpected: map[string]any{"event_ids": []string{"4104", "4688"}, "found_ids": []string{"4104"}, "missing_ids": []string{"4688"}, "reason": "one of two", "window_seconds": 300}}
+		EventsExpected: map[string]any{"event_ids": []string{"4104", "4688"}, "found_ids": []string{"4104"}, "missing_ids": []string{"4688"}, "reason": "one of two", "window_seconds": 300,
+			"attribution": "marker", "marker_events": 2, "marker": "oaev-implant-INTERNAL"}}
 	rule := r.rule
 	r.st.gaps = []storage.Gap{{ID: uuid.New(), TechniqueID: "T1059.001", GapType: "rule_gap", Description: "no rule", SigmaRuleID: &rule.ID}, {ID: uuid.New(), GapType: "telemetry_gap"}}
 	rec := r.do("rev", "GET", "/api/v1/missions/"+m.ID.String()+"/graph", "")
@@ -175,6 +184,12 @@ func TestMissionGraphLinksStepVerdictGapAndSigmaWithSanitisedEvidence(t *testing
 	}
 	if verdict["siem_query"] != "<Reports/>" || len(verdict["missing_ids"].([]any)) != 1 {
 		t.Errorf("evidence = %v", verdict)
+	}
+	if verdict["attribution"] != "marker" || verdict["marker_events"].(float64) != 2 {
+		t.Errorf("attribution missing from evidence: %v", verdict)
+	}
+	if _, leaked := verdict["marker"]; leaked {
+		t.Error("the raw marker string is not part of the evidence contract")
 	}
 	if len(d["edges"].([]any)) < 6 {
 		t.Errorf("edges = %v", d["edges"])

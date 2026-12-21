@@ -1,5 +1,5 @@
 import type {
-  Approval, Contract, AuditEntry, CampaignDetail, Campaign, ChainResult, CoverageGap, Health, Inject, Page,
+  Approval, Contract, AuditEntry, CampaignDetail, Campaign, ChainResult, CoverageGap, CoverageResponse, Health, RetestsResponse, Inject, Page,
   Mission, MissionBudget, MissionGraph, MissionStep, Scope, Settings, SigmaRule, Suggestion, Summary, Tactic, TrendPoint, User,
 } from './types'
 
@@ -98,6 +98,11 @@ export const api = {
     approve: (id: string) => post<Inject>(`/catalog/${encodeURIComponent(id)}/approve`),
     revoke: (id: string) => post<Inject>(`/catalog/${encodeURIComponent(id)}/revoke`),
     remove: (id: string) => apiFetch<void>(`/catalog/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
+  coverage: { get: (host?: string) => apiFetch<CoverageResponse>('/coverage' + toQueryString({ host })) },
+  retests: {
+    list: () => apiFetch<RetestsResponse>('/retests'),
+    start: (id: string) => post<{ id: string }>(`/retests/${encodeURIComponent(id)}/start`),
   },
   scope: { get: () => apiFetch<Scope>('/scope') },
   audit: {

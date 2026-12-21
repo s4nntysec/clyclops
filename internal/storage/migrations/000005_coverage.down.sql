@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS coverage_cells;
+DROP TABLE IF EXISTS assets;

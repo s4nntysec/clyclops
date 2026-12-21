@@ -358,10 +358,10 @@ func (c *Client) QueryEvents(ctx context.Context, host string, eventIDs []string
 	}
 
 	res := &QueryResult{Query: body, Events: []Event{}}
-	total := 0
-	for off := 0; len(res.Events) < maxResults; off += pageSize {
+	total, fetched := 0, 0 // fetched counts every event the SIEM returned, kept or not
+	for off := 0; fetched < maxResults; off += pageSize {
 		want := pageSize
-		if r := maxResults + 1 - len(res.Events); r < want { // +1 to detect truncation
+		if r := maxResults + 1 - fetched; r < want { // +1 to detect truncation
 			want = r
 		}
 		page, err := c.do(ctx, op, func(r *resty.Request) (*resty.Response, error) {
@@ -382,7 +382,11 @@ func (c *Client) QueryEvents(ctx context.Context, host string, eventIDs []string
 			for _, a := range e.Attrs {
 				attrs[a.Name] = strings.TrimSpace(a.Value)
 			}
+			fetched++
 			ev, err := toEvent(attrs, eventIDs)
+			if errors.Is(err, errNoRequestedID) {
+				continue // server-side CONTAIN is looser than our token match (e.g. "1" in "Sysmon-10"): not evidence
+			}
 			if err != nil {
 				return nil, fmt.Errorf("%s: event %d: %w", op, off+i, err)
 			}
@@ -392,14 +396,15 @@ func (c *Client) QueryEvents(ctx context.Context, host string, eventIDs []string
 			break
 		}
 	}
-	res.TotalFound = len(res.Events)
+	res.TotalFound = fetched
 	if total > res.TotalFound {
 		res.TotalFound = total
 	}
 	if len(res.Events) > maxResults {
 		res.Events = res.Events[:maxResults]
 	}
-	res.Truncated = res.TotalFound > len(res.Events)
+	// Truncated when the SIEM has more than we read (skipped noise still counts as read).
+	res.Truncated = res.TotalFound > min(fetched, maxResults)
 	res.QueryDurationMs = int(time.Since(start) / time.Millisecond)
 	return res, nil
 }
@@ -479,6 +484,34 @@ func (c *Client) do(ctx context.Context, op string, f func(*resty.Request) (*res
 	return resp, checkResp(op, resp, err)
 }
 
+// errNoRequestedID marks an event the SIEM returned that carries none of the requested ids.
+var errNoRequestedID = errors.New("event matches none of the requested ids")
+
+// eventTypeHasID reports whether id appears in eventType as a whole token
+// ("Win-Security-4688" has 4688; "Win-Sysmon-10-ProcessAccess" does NOT have
+// "1"). FortiSIEM's CONTAIN is a substring match, so without this a short
+// Sysmon id would label unrelated events as evidence.
+func eventTypeHasID(eventType, id string) bool {
+	if id == "" {
+		return false
+	}
+	alnum := func(b byte) bool {
+		return b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
+	}
+	for from := 0; ; {
+		i := strings.Index(eventType[from:], id)
+		if i < 0 {
+			return false
+		}
+		i += from
+		end := i + len(id)
+		if (i == 0 || !alnum(eventType[i-1])) && (end == len(eventType) || !alnum(eventType[end])) {
+			return true
+		}
+		from = i + 1
+	}
+}
+
 // toEvent normalises one FortiSIEM event. The EventID is the requested ID the
 // event satisfied (matched through eventType or winEventId), so the correlator
 // can compare it with the catalog's expected IDs. A missing/invalid timestamp
@@ -486,13 +519,13 @@ func (c *Client) do(ctx context.Context, op string, f func(*resty.Request) (*res
 func toEvent(a map[string]string, requested []string) (*Event, error) {
 	id := ""
 	for _, r := range requested {
-		if a["winEventId"] == r || strings.Contains(a["eventType"], r) {
+		if a["winEventId"] == r || eventTypeHasID(a["eventType"], r) {
 			id = r
 			break
 		}
 	}
 	if id == "" {
-		return nil, fmt.Errorf("event matches none of the requested ids (eventType %q)", truncate(a["eventType"], 60))
+		return nil, fmt.Errorf("%w (eventType %q)", errNoRequestedID, truncate(a["eventType"], 60))
 	}
 	ts, err := parseTime(a["eventTime"], a["phRecvTime"])
 	if err != nil {

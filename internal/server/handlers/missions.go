@@ -27,6 +27,18 @@ type MissionStore interface {
 	GetMission(ctx context.Context, id uuid.UUID) (*storage.Mission, error)
 	ListMissions(ctx context.Context, limit int) ([]storage.Mission, error)
 	ListMissionSteps(ctx context.Context, missionID uuid.UUID) ([]storage.MissionStep, error)
+	ListIntents(ctx context.Context, missionID uuid.UUID) ([]storage.Intent, error)
+}
+
+type intentView struct {
+	Seq        int        `json:"seq"`
+	InjectID   string     `json:"inject_id"`
+	Status     string     `json:"status"`
+	Outcome    *string    `json:"outcome"`
+	CampaignID *uuid.UUID `json:"campaign_id"`
+	ClaimedBy  *string    `json:"claimed_by"`
+	CreatedAt  time.Time  `json:"created_at"`
+	FinishedAt *time.Time `json:"finished_at"`
 }
 
 type missionView struct {
@@ -113,7 +125,17 @@ func (a *api) getMission(w http.ResponseWriter, r *http.Request) {
 		sv = append(sv, missionStepView{Seq: s.Seq, Action: s.Action, InjectID: s.InjectID, Rationale: s.Rationale,
 			CampaignID: s.CampaignID, Outcome: s.Outcome, CreatedAt: s.CreatedAt})
 	}
-	server.WriteJSON(w, http.StatusOK, map[string]any{"mission": toMission(m), "steps": sv})
+	ins, err := a.Missions.ListIntents(r.Context(), id)
+	if err != nil {
+		fail(w, r, err)
+		return
+	}
+	iv := make([]intentView, 0, len(ins))
+	for _, i := range ins {
+		iv = append(iv, intentView{Seq: i.Seq, InjectID: i.InjectID, Status: i.Status, Outcome: i.Outcome,
+			CampaignID: i.CampaignID, ClaimedBy: i.ClaimedBy, CreatedAt: i.CreatedAt, FinishedAt: i.FinishedAt})
+	}
+	server.WriteJSON(w, http.StatusOK, map[string]any{"mission": toMission(m), "steps": sv, "intents": iv})
 }
 
 type startMissionReq struct {

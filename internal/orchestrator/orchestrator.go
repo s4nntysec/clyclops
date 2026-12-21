@@ -124,6 +124,18 @@ type Gate interface {
 	Check(ctx context.Context, entityType string, entityID uuid.UUID) (string, *storage.Approval, error)
 }
 
+// Coverage folds a finished campaign's verdict into the detection-coverage
+// frontier (*coverage.Service). Optional.
+type Coverage interface {
+	Record(ctx context.Context, v *storage.Verdict, spec catalog.InjectSpec) error
+}
+
+// Expectations writes a conclusive verdict back to the OpenAEV simulation that
+// ran the inject (*expectations.Reporter). Optional.
+type Expectations interface {
+	Report(ctx context.Context, atomicTestingID string, v *storage.Verdict) (int, error)
+}
+
 // Auditor records audit entries (*auditlog.Logger).
 type Auditor interface {
 	Log(ctx context.Context, entityType, entityID, action, actor string,
@@ -174,6 +186,9 @@ type Dependencies struct {
 	Gate       Gate
 	Audit      Auditor
 	Publisher  Publisher // optional
+	Coverage   Coverage  // optional: the frontier is updated when set
+	// Expectations (optional): verdicts of executed campaigns are answered in OpenAEV.
+	Expectations Expectations
 }
 
 // Actor is the authenticated user behind a request.
@@ -525,6 +540,10 @@ func (o *Orchestrator) Run(ctx context.Context, id uuid.UUID) (err error) {
 	finalStatus, upd := out.status, out.upd
 	cctx, ccancel := o.cleanupCtx()
 	defer ccancel()
+	// The frontier is updated BEFORE the campaign becomes "completed": a mission
+	// that polls for completion and immediately re-plans must already see the
+	// cell this verdict closed, or it would repeat the same test.
+	o.recordCoverage(cctx, c, spec, out.verdict)
 	if terr := o.d.Store.TransitionCampaignStatus(cctx, id, StatusRunning, finalStatus, upd); terr != nil {
 		if errors.Is(terr, storage.ErrNotPending) {
 			terminal = true // aborted concurrently: Abort already recorded and published it
@@ -543,6 +562,7 @@ func (o *Orchestrator) Run(ctx context.Context, id uuid.UUID) (err error) {
 	}
 	o.audit(cctx, id, "campaign_completed", auditActor, data)
 	o.publish(id, "status", data)
+	o.reportExpectations(cctx, c, out)
 	o.analyze(runCtx, c, spec, out.verdict)
 	o.publish(id, "done", map[string]any{})
 	return nil
@@ -553,6 +573,8 @@ type outcome struct {
 	status  string
 	upd     storage.CampaignUpdate
 	verdict *storage.Verdict // nil for dry runs
+	// atomicID is the OpenAEV atomic testing launched ("" in measure mode).
+	atomicID string
 }
 
 // execute performs the simulation and measurement; it returns the terminal
@@ -567,10 +589,13 @@ func (o *Orchestrator) execute(ctx context.Context, c *storage.Campaign, spec *c
 	}
 
 	executionFailed := false
+	marker, atomicID := "", ""
 	if c.Mode == ModeExecute {
-		if _, err := o.d.OpenAEV.FireInject(ctx, spec.ID, c.TargetHost, c.TargetUser, c.ID.String(), false); err != nil {
+		fired, err := o.d.OpenAEV.FireInject(ctx, spec.ID, c.TargetHost, c.TargetUser, c.ID.String(), false)
+		if err != nil {
 			return nil, fmt.Errorf("fire inject (not retried; it may or may not have started): %w", err)
 		}
+		marker, atomicID = implantMarker(fired), atomicTestingID(fired)
 		res, err := o.d.OpenAEV.WaitForCompletion(ctx, c.ID.String(), o.opt.ExecutionTimeout, o.opt.PollInterval)
 		switch {
 		case errors.Is(err, openaev.ErrTimeout):
@@ -589,15 +614,65 @@ func (o *Orchestrator) execute(ctx context.Context, c *storage.Campaign, spec *c
 	}
 
 	v, err := o.d.Correlator.Correlate(ctx, correlator.Request{CampaignID: c.ID, Inject: *spec,
-		TargetHost: c.TargetHost, T0: t0, ExecutionFailed: executionFailed})
+		TargetHost: c.TargetHost, T0: t0, ExecutionFailed: executionFailed, Marker: marker})
 	if err != nil && v == nil {
 		return nil, fmt.Errorf("correlate: %w", err)
 	}
 	if err != nil {
 		slog.WarnContext(ctx, "orchestrator: correlator audit failed; verdict was stored", "campaign", c.ID, "err", err)
 	}
-	return &outcome{status: StatusCompleted, verdict: v,
+	return &outcome{status: StatusCompleted, verdict: v, atomicID: atomicID,
 		upd: storage.CampaignUpdate{Verdict: &v.Verdict, MTTDSeconds: v.MTTDSeconds}}, nil
+}
+
+// recordCoverage updates the coverage frontier. Like analyze, its failure is
+// audited but never undoes the already-recorded verdict.
+func (o *Orchestrator) recordCoverage(ctx context.Context, c *storage.Campaign, spec *catalog.InjectSpec, v *storage.Verdict) {
+	if o.d.Coverage == nil || v == nil {
+		return
+	}
+	if err := o.d.Coverage.Record(ctx, v, *spec); err != nil {
+		slog.WarnContext(ctx, "orchestrator: coverage update failed", "campaign", c.ID, "err", err)
+		o.audit(ctx, c.ID, "coverage_failed", auditActor, map[string]any{"error": errString(err)})
+	}
+}
+
+// atomicTestingID is the OpenAEV atomic testing a fired campaign created ("" if unknown).
+func atomicTestingID(r *openaev.InjectResult) string {
+	if r == nil {
+		return ""
+	}
+	id, _ := r.Raw["atomic_testing_id"].(string)
+	return id
+}
+
+// reportExpectations answers the OpenAEV expectations of an executed campaign.
+// Like analyze, a failure is audited and never undoes the recorded verdict.
+func (o *Orchestrator) reportExpectations(ctx context.Context, c *storage.Campaign, out *outcome) {
+	if o.d.Expectations == nil || out.verdict == nil || out.atomicID == "" {
+		return
+	}
+	n, err := o.d.Expectations.Report(ctx, out.atomicID, out.verdict)
+	if err != nil {
+		slog.WarnContext(ctx, "orchestrator: openaev expectations", "campaign", c.ID, "answered", n, "err", err)
+		o.audit(ctx, c.ID, "expectations_failed", auditActor, map[string]any{"answered": n, "error": errString(err)})
+		return
+	}
+	if n > 0 {
+		o.audit(ctx, c.ID, "expectations_answered", auditActor, map[string]any{"answered": n, "verdict": out.verdict.Verdict})
+	}
+}
+
+// implantMarker derives the implant process-name prefix of a fired run from the
+// OpenAEV atomic testing id; "" when unknown (the correlator then attributes by
+// host and window only).
+func implantMarker(r *openaev.InjectResult) string {
+	if r == nil {
+		return ""
+	}
+	id, _ := r.Raw["atomic_testing_id"].(string)
+	m, _ := openaev.ImplantMarker(id)
+	return m
 }
 
 // analyze classifies gaps and drafts Sigma rules. Its failures are logged and

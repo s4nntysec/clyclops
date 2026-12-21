@@ -24,6 +24,8 @@ type fakeStore struct {
 	steps     []*storage.MissionStep
 	campaigns map[uuid.UUID]*storage.Campaign
 	gaps      map[uuid.UUID][]storage.Gap
+	intents   []*storage.Intent
+	intentErr error // injected failure for InsertIntent
 }
 
 func newStore() *fakeStore {
@@ -612,4 +614,82 @@ func TestPlatformFilterOffersOnlyInjectsForTheHostOS(t *testing.T) {
 	if got := ids(pl2); len(got) != 4 {
 		t.Errorf("unfiltered candidates = %v", got)
 	}
+}
+
+// ---- intent ledger fake (mirrors the SQL rules) ----
+
+func (f *fakeStore) InsertIntent(_ context.Context, i *storage.Intent) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.intentErr != nil {
+		return f.intentErr
+	}
+	for _, x := range f.intents {
+		active := x.Status == "queued" || x.Status == "claimed"
+		if (active && strings.EqualFold(x.TargetHost, i.TargetHost) && x.InjectID == i.InjectID) ||
+			(x.MissionID == i.MissionID && x.Seq == i.Seq) {
+			return storage.ErrDuplicate
+		}
+	}
+	i.ID, i.Status = uuid.New(), "queued"
+	cp := *i
+	f.intents = append(f.intents, &cp)
+	return nil
+}
+func (f *fakeStore) ClaimIntent(_ context.Context, mid uuid.UUID, worker string) (*storage.Intent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, x := range f.intents {
+		if x.MissionID == mid && x.Status == "queued" {
+			x.Status, x.ClaimedBy = "claimed", &worker
+			cp := *x
+			return &cp, nil
+		}
+	}
+	return nil, storage.ErrNotFound
+}
+func (f *fakeStore) AttachIntentCampaign(_ context.Context, id, cid uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, x := range f.intents {
+		if x.ID == id && x.Status == "claimed" {
+			x.CampaignID = &cid
+			return nil
+		}
+	}
+	return storage.ErrNotPending
+}
+func (f *fakeStore) FinishIntent(_ context.Context, id uuid.UUID, status, outcome string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, x := range f.intents {
+		if x.ID == id && (x.Status == "queued" || x.Status == "claimed") {
+			x.Status, x.Outcome = status, &outcome
+			return nil
+		}
+	}
+	return storage.ErrNotPending
+}
+func (f *fakeStore) CancelMissionIntents(_ context.Context, mid uuid.UUID, reason string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, x := range f.intents {
+		if x.MissionID == mid && (x.Status == "queued" || x.Status == "claimed") {
+			x.Status, x.Outcome = "cancelled", &reason
+			n++
+		}
+	}
+	return n, nil
+}
+func (f *fakeStore) intentsOf(mid uuid.UUID) []storage.Intent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []storage.Intent
+	for _, x := range f.intents {
+		if x.MissionID == mid {
+			out = append(out, *x)
+		}
+	}
+	return out
 }

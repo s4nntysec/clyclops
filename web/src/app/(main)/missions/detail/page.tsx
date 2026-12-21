@@ -41,10 +41,12 @@ function Detail() {
           <span>planner <b className="text-foreground">{m.planner}</b></span><span>by {m.initiated_by}</span><span>{dt(m.created_at)}</span>
         </div>
         {m.stop_reason && <p className="mt-2 text-sm">Stopped: {m.stop_reason}</p>}
+        {m.usage.summary && <p className="mt-1 text-sm text-muted-foreground">Summary: {m.usage.summary}</p>}
       </Card>
-      <div className="grid gap-4 sm:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-5">
         {([['Steps', `${m.usage.steps ?? 0} / ${b.max_steps ?? '–'}`], ['Planner calls', `${m.usage.planner_calls ?? 0} / ${b.max_planner_calls ?? '–'}`],
-          ['Rejected decisions', `${m.usage.rejected_decisions ?? 0}`], ['Max blast', b.max_blast_radius ?? '–']] as const).map(([k, v]) => (
+          ['Rejected decisions', `${m.usage.rejected_decisions ?? 0}`], ['Max blast', b.max_blast_radius ?? '–'],
+          ['LLM tokens', `${m.usage.tokens_total ?? 0} / ${b.max_tokens ?? '–'}`]] as const).map(([k, v]) => (
           <Card key={k}><div className="text-xs text-muted-foreground">{k}</div><div className="text-xl font-semibold">{v}</div></Card>))}
       </div>
       {m.status === 'running' && steps.some((s) => s.action === 'run' && !s.outcome) && (

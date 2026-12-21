@@ -4,13 +4,9 @@ import (
 	"context"
 	"sort"
 	"strings"
-)
 
-// killChain orders tactics so an untouched mission walks the matrix in a
-// sensible attacker order.
-var killChain = []string{"initial_access", "execution", "persistence", "privilege_escalation",
-	"defense_evasion", "credential_access", "discovery", "lateral_movement", "collection",
-	"command_and_control", "exfiltration", "impact"}
+	"github.com/soow-sigma/cyclops/internal/coverage"
+)
 
 // Heuristic is a deterministic planner (no LLM): untested injects first, those
 // matching the goal's words before others, in kill-chain order; then retests of
@@ -24,14 +20,14 @@ func (Heuristic) Name() string { return "heuristic" }
 // Next implements Planner.
 func (Heuristic) Next(_ context.Context, s State) (Decision, error) {
 	goal := strings.ToLower(s.Goal)
-	rank := func(tactic string) int {
-		for i, t := range killChain {
-			if t == tactic {
-				return i
-			}
-		}
-		return len(killChain)
+	// With a coverage frontier the candidates arrive already ranked by
+	// coverage.Rank (goal match, then never-measured, expired, known gap, then
+	// kill-chain order): take the best one.
+	if len(s.Candidates) > 0 && s.Candidates[0].Frontier != "" {
+		c := s.Candidates[0]
+		return Decision{Action: ActionRun, InjectID: c.ID, Rationale: "closes an open coverage cell (" + c.Frontier + ")"}, nil
 	}
+	rank := coverage.TacticRank
 	score := func(c Candidate) int {
 		sc := 0
 		if strings.Contains(goal, strings.ToLower(c.TechniqueID)) || strings.Contains(goal, strings.ReplaceAll(c.Tactic, "_", " ")) ||

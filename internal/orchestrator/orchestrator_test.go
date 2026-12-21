@@ -162,6 +162,7 @@ type fakeOpenAEV struct {
 	waitRes  *openaev.InjectResult
 	waitErr  error
 	fireHook func()
+	fireRaw  map[string]any
 	mu       sync.Mutex
 	fires    []fireCall
 }
@@ -182,7 +183,7 @@ func (f *fakeOpenAEV) FireInject(_ context.Context, inj, host string, _ *string,
 	if f.fireErr != nil {
 		return nil, f.fireErr
 	}
-	return &openaev.InjectResult{Status: openaev.StatusQueued, DryRun: dry}, nil
+	return &openaev.InjectResult{Status: openaev.StatusQueued, DryRun: dry, Raw: f.fireRaw}, nil
 }
 func (f *fakeOpenAEV) GetCampaignStatus(context.Context, string) (*openaev.InjectResult, error) {
 	return nil, nil
@@ -361,6 +362,8 @@ type rig struct {
 	gate    *fakeGate
 	au      *fakeAudit
 	pub     *fakePub
+	cov     *fakeCoverage
+	exp     *fakeExpectations
 	sleeps  []time.Duration
 	smu     sync.Mutex
 	sleepFn func(ctx context.Context, d time.Duration) error
@@ -379,6 +382,8 @@ func newRig(t *testing.T, mut func(*Options)) *rig {
 	l := &callLog{}
 	r := &rig{log: l, st: newStore(l), oa: &fakeOpenAEV{log: l}, co: &fakeCorrelator{log: l},
 		an: &fakeAnalyzer{log: l}, wr: &fakeWriter{log: l}, gate: &fakeGate{log: l}, au: &fakeAudit{}, pub: &fakePub{}}
+	r.cov = &fakeCoverage{st: r.st}
+	r.exp = &fakeExpectations{}
 	opt := Options{Scope: config.ScopeConfig{CanaryHosts: []string{"canary-01", "canary-02"}, CanaryUsers: []string{"synthetic-01"}},
 		Now: func() time.Time { return fixedNow },
 		Sleep: func(ctx context.Context, d time.Duration) error {
@@ -396,7 +401,7 @@ func newRig(t *testing.T, mut func(*Options)) *rig {
 		mut(&opt)
 	}
 	r.o = New(Dependencies{Catalog: cat, Store: r.st, OpenAEV: r.oa, Correlator: r.co, Analyzer: r.an, Writer: r.wr,
-		Gate: r.gate, Audit: r.au, Publisher: r.pub}, opt)
+		Gate: r.gate, Audit: r.au, Publisher: r.pub, Coverage: r.cov, Expectations: r.exp}, opt)
 	t.Cleanup(func() { _ = r.o.Shutdown(context.Background()) })
 	return r
 }
@@ -1102,4 +1107,157 @@ func TestNilPublisherAndDefaults(t *testing.T) {
 		t.Error("default Sleep ignores cancellation")
 	}
 	_ = o.Shutdown(context.Background())
+}
+
+// ---- coverage frontier ----
+
+// fakeCoverage records what the orchestrator hands the frontier and the status
+// the campaign had at that moment (it must still be "running").
+type fakeCoverage struct {
+	st       *fakeStore
+	mu       sync.Mutex
+	err      error
+	verdicts []string
+	spec     []string
+	status   []string
+}
+
+func (f *fakeCoverage) Record(_ context.Context, v *storage.Verdict, spec catalog.InjectSpec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verdicts, f.spec = append(f.verdicts, v.Verdict), append(f.spec, spec.ID)
+	f.status = append(f.status, f.st.get(v.CampaignID).Status)
+	return f.err
+}
+
+func TestVerdictIsRecordedInTheFrontierBeforeTheCampaignCompletes(t *testing.T) {
+	r := newRig(t, nil)
+	r.co.verdict = "miss"
+	res := r.submit(t, nil)
+	r.o.Wait()
+	if len(r.cov.verdicts) != 1 || r.cov.verdicts[0] != "miss" || r.cov.spec[0] != "low" {
+		t.Fatalf("recorded = %v %v", r.cov.verdicts, r.cov.spec)
+	}
+	if r.cov.status[0] != StatusRunning {
+		t.Errorf("campaign was %q when the frontier was updated: a mission polling for completion could re-plan on stale coverage", r.cov.status[0])
+	}
+	if r.st.get(res.Campaign.ID).Status != StatusCompleted {
+		t.Error("campaign not completed")
+	}
+}
+
+func TestFrontierFailureNeverUndoesTheVerdict(t *testing.T) {
+	r := newRig(t, nil)
+	r.co.verdict = "detected"
+	r.cov.err = errors.New("db down")
+	res := r.submit(t, nil)
+	r.o.Wait()
+	if c := r.st.get(res.Campaign.ID); c.Status != StatusCompleted || c.Verdict == nil || *c.Verdict != "detected" {
+		t.Errorf("campaign = %+v", c)
+	}
+	if !r.au.has("coverage_failed") {
+		t.Error("failure must be audited")
+	}
+}
+
+func TestDryRunIsNotRecordedAsTested(t *testing.T) {
+	r := newRig(t, nil)
+	r.submit(t, func(q *SubmitRequest) { q.DryRun = true })
+	r.o.Wait()
+	if len(r.cov.verdicts) != 0 {
+		t.Errorf("a dry run has no verdict, got %v", r.cov.verdicts)
+	}
+}
+
+func TestImplantMarkerFromTheAtomicTestingReachesTheCorrelator(t *testing.T) {
+	r := newRig(t, nil)
+	r.oa.fireRaw = map[string]any{"atomic_testing_id": "6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95"}
+	r.submit(t, nil)
+	r.o.Wait()
+	if got := r.co.reqs[0].Marker; got != "oaev-implant-6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95-agent-" {
+		t.Errorf("marker = %q", got)
+	}
+}
+
+func TestNoMarkerWhenTheAtomicIDIsMissingOrSuspicious(t *testing.T) {
+	for _, raw := range []map[string]any{nil, {"atomic_testing_id": `x" OR 1=1`}, {"atomic_testing_id": 7}} {
+		r := newRig(t, nil)
+		r.oa.fireRaw = raw
+		r.submit(t, nil)
+		r.o.Wait()
+		if got := r.co.reqs[0].Marker; got != "" {
+			t.Errorf("raw %v produced marker %q", raw, got)
+		}
+	}
+}
+
+func TestMeasureModeHasNoMarker(t *testing.T) {
+	r := newRig(t, nil)
+	r.oa.fireRaw = map[string]any{"atomic_testing_id": "6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95"}
+	r.submit(t, func(q *SubmitRequest) { q.Mode = ModeMeasure })
+	r.o.Wait()
+	if got := r.co.reqs[0].Marker; got != "" {
+		t.Errorf("measure mode fires nothing, marker = %q", got)
+	}
+}
+
+// ---- OpenAEV expectations write-back ----
+
+type fakeExpectations struct {
+	mu    sync.Mutex
+	err   error
+	n     int
+	ids   []string
+	verds []string
+}
+
+func (f *fakeExpectations) Report(_ context.Context, id string, v *storage.Verdict) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ids, f.verds = append(f.ids, id), append(f.verds, v.Verdict)
+	return f.n, f.err
+}
+
+func TestExecutedVerdictIsAnsweredInOpenAEV(t *testing.T) {
+	r := newRig(t, nil)
+	r.oa.fireRaw = map[string]any{"atomic_testing_id": "6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95"}
+	r.co.verdict, r.exp.n = "detected", 2
+	r.submit(t, nil)
+	r.o.Wait()
+	if len(r.exp.ids) != 1 || r.exp.ids[0] != "6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95" || r.exp.verds[0] != "detected" {
+		t.Fatalf("reported = %v %v", r.exp.ids, r.exp.verds)
+	}
+	if !r.au.has("expectations_answered") {
+		t.Error("answer not audited")
+	}
+}
+
+func TestExpectationFailureNeverUndoesTheVerdict(t *testing.T) {
+	r := newRig(t, nil)
+	r.oa.fireRaw = map[string]any{"atomic_testing_id": "6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95"}
+	r.co.verdict, r.exp.err = "miss", errors.New("HTTP 403")
+	res := r.submit(t, nil)
+	r.o.Wait()
+	if c := r.st.get(res.Campaign.ID); c.Status != StatusCompleted || *c.Verdict != "miss" {
+		t.Errorf("campaign = %+v", c)
+	}
+	if !r.au.has("expectations_failed") {
+		t.Error("failure not audited")
+	}
+}
+
+func TestNothingIsReportedWithoutAnAtomicTestingOrAVerdict(t *testing.T) {
+	r := newRig(t, nil) // no atomic id returned
+	r.submit(t, nil)
+	r.o.Wait()
+	r2 := newRig(t, nil)
+	r2.oa.fireRaw = map[string]any{"atomic_testing_id": "6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95"}
+	r2.submit(t, func(q *SubmitRequest) { q.DryRun = true })
+	r2.o.Wait()
+	r3 := newRig(t, nil)
+	r3.submit(t, func(q *SubmitRequest) { q.Mode = ModeMeasure })
+	r3.o.Wait()
+	if len(r.exp.ids)+len(r2.exp.ids)+len(r3.exp.ids) != 0 {
+		t.Errorf("reported %v %v %v", r.exp.ids, r2.exp.ids, r3.exp.ids)
+	}
 }

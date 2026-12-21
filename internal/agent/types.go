@@ -31,6 +31,8 @@ const (
 	HardMaxPlannerCall = 60
 	HardMaxRepeats     = 3
 	HardMaxFailures    = 5
+	HardMaxTokens      = 1_000_000
+	DefaultMaxTokens   = 100_000
 )
 
 // Mission statuses.
@@ -65,6 +67,10 @@ type Budget struct {
 	MaxRepeats      int    `json:"max_repeats_per_inject"`
 	MaxFailures     int    `json:"max_consecutive_failures"`
 	MaxBlast        string `json:"max_blast_radius"` // low|medium (high is never autonomous)
+	// MaxTokens caps the LLM tokens (input + output) a mission may spend. The
+	// mission stops before a call that could exceed it. Planners that do not call
+	// an LLM report zero and are never limited by it.
+	MaxTokens int `json:"max_tokens"`
 }
 
 // Candidate is one inject the planner may pick.
@@ -77,6 +83,9 @@ type Candidate struct {
 	Description   string `json:"description"`
 	TimesRun      int    `json:"times_run"`
 	LastVerdict   string `json:"last_verdict,omitempty"`
+	// Frontier is the state of the best open coverage cell this inject can close
+	// on the target (untested|stale|tested_gap). Empty when no frontier is wired.
+	Frontier string `json:"frontier,omitempty"`
 }
 
 // StepRecord is what the planner is told about a finished step. It contains
@@ -92,14 +101,16 @@ type StepRecord struct {
 
 // State is the planner's whole view of the mission.
 type State struct {
-	Goal        string       `json:"goal"`
-	TargetHost  string       `json:"target_host"`
-	Mode        string       `json:"mode"`
-	StepsLeft   int          `json:"steps_left"`
-	CallsLeft   int          `json:"planner_calls_left"`
-	SecondsLeft int          `json:"seconds_left"`
-	Candidates  []Candidate  `json:"candidates"`
-	History     []StepRecord `json:"history"`
+	Goal        string `json:"goal"`
+	TargetHost  string `json:"target_host"`
+	Mode        string `json:"mode"`
+	StepsLeft   int    `json:"steps_left"`
+	CallsLeft   int    `json:"planner_calls_left"`
+	SecondsLeft int    `json:"seconds_left"`
+	// OpenCells is how many coverage cells on the target are still open (0 when no frontier is wired).
+	OpenCells  int          `json:"open_cells,omitempty"`
+	Candidates []Candidate  `json:"candidates"`
+	History    []StepRecord `json:"history"`
 }
 
 // Decision is the planner's answer.
@@ -107,7 +118,11 @@ type Decision struct {
 	Action    string // run|stop
 	InjectID  string
 	Rationale string
+	Tokens    Tokens // LLM usage of this decision (zero for non-LLM planners)
 }
+
+// Tokens is the usage a planner call reports.
+type Tokens struct{ In, Out int }
 
 // Planner chooses the next step. Implementations must not be trusted.
 type Planner interface {

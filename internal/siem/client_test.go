@@ -223,9 +223,8 @@ func TestPaginationTruncationAndCap(t *testing.T) {
 
 func TestMalformedEventsAreErrorsNotSilentlyDropped(t *testing.T) {
 	for name, attrs := range map[string]map[string]string{
-		"no timestamp":   {"eventType": "Win-4104", "hostName": "h"},
-		"bad timestamp":  {"eventType": "Win-4104", "hostName": "h", "eventTime": "yesterday"},
-		"unmatched type": {"eventType": "Something-else", "hostName": "h", "eventTime": "2026-12-18T12:00:01Z"},
+		"no timestamp":  {"eventType": "Win-4104", "hostName": "h"},
+		"bad timestamp": {"eventType": "Win-4104", "hostName": "h", "eventTime": "yesterday"},
 	} {
 		f, c := newFake(t)
 		f.events = xmlEvents(1, xmlEvent(attrs))
@@ -237,6 +236,40 @@ func TestMalformedEventsAreErrorsNotSilentlyDropped(t *testing.T) {
 	f.events = "<not-xml"
 	if _, err := query(c); err == nil {
 		t.Error("garbage events body accepted")
+	}
+}
+
+// FortiSIEM's CONTAIN is a substring match: asking for Sysmon id "1" also
+// returns "Win-Sysmon-10-..." and "Win-Sysmon-11-...". Those are noise, never
+// evidence, and must not fail the query or count toward truncation.
+func TestShortSysmonIDsMatchWholeTokensOnly(t *testing.T) {
+	f, c := newFake(t)
+	f.events = xmlEvents(4,
+		xmlEvent(map[string]string{"eventType": "Win-Sysmon-1-ProcessCreate", "hostName": "h", "eventTime": "2026-12-18T12:00:01Z"}),
+		xmlEvent(map[string]string{"eventType": "Win-Sysmon-10-ProcessAccess", "hostName": "h", "eventTime": "2026-12-18T12:00:02Z"}),
+		xmlEvent(map[string]string{"eventType": "Win-Sysmon-11-FileCreate", "hostName": "h", "eventTime": "2026-12-18T12:00:03Z"}),
+		xmlEvent(map[string]string{"eventType": "Something-else", "hostName": "h", "eventTime": "2026-12-18T12:00:04Z"}))
+	res, err := c.QueryEvents(context.Background(), "h", []string{"1"}, t0, t1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Events) != 1 || res.Events[0].EventID != "1" || res.Truncated {
+		t.Errorf("events=%d truncated=%v: %+v", len(res.Events), res.Truncated, res.Events)
+	}
+}
+
+func TestEventTypeHasID(t *testing.T) {
+	for _, c := range []struct {
+		typ, id string
+		want    bool
+	}{
+		{"Win-Sysmon-1-ProcessCreate", "1", true}, {"Win-Sysmon-10-ProcessAccess", "1", false}, {"Win-Sysmon-10-ProcessAccess", "10", true},
+		{"Win-Security-4688", "4688", true}, {"Win-Security-46880", "4688", false}, {"4688", "4688", true}, {"x4688", "4688", false},
+		{"Win-Sysmon-11-1-X", "1", true}, {"", "1", false}, {"abc", "", false},
+	} {
+		if got := eventTypeHasID(c.typ, c.id); got != c.want {
+			t.Errorf("eventTypeHasID(%q,%q) = %v", c.typ, c.id, got)
+		}
 	}
 }
 

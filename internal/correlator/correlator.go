@@ -40,6 +40,27 @@ import (
 	"github.com/soow-sigma/cyclops/internal/storage"
 )
 
+// Evidence attribution levels.
+const (
+	AttributionMarker = "marker" // an event carries the implant marker of this run
+	AttributionWindow = "window" // matched by host and time window only
+)
+
+// HasMarker reports whether any text attribute of the event contains marker
+// (case-insensitive). An empty marker never matches.
+func HasMarker(e siem.Event, marker string) bool {
+	marker = strings.ToLower(strings.TrimSpace(marker))
+	if marker == "" {
+		return false
+	}
+	for _, v := range e.Raw {
+		if s, ok := v.(string); ok && strings.Contains(strings.ToLower(s), marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // Verdict values (match the campaigns/verdicts CHECK constraints).
 const (
 	VerdictDetected     = "detected"
@@ -74,6 +95,11 @@ type Request struct {
 	// ExecutionFailed marks a campaign whose inject did not run to completion;
 	// the verdict is then inconclusive and the SIEM is not queried.
 	ExecutionFailed bool
+	// Marker (optional) is the OpenAEV implant process-name prefix of this run
+	// (openaev.ImplantMarker). It only labels evidence: an event whose raw text
+	// contains it is attributed to this run with certainty. It never changes a
+	// verdict, because not every telemetry source records process lineage.
+	Marker string
 }
 
 // Outcome is the pure classification result.
@@ -84,6 +110,11 @@ type Outcome struct {
 	MissingIDs  []string
 	Matched     []siem.Event // events that counted as evidence
 	Reason      string
+	// MarkerEvents is how many matched events carry the run's marker.
+	MarkerEvents int
+	// Attribution is "marker" when at least one matched event carries the
+	// marker (the SIEM provably sees this run), else "window" (host + time only).
+	Attribution string
 }
 
 // Options tunes the Correlator.
@@ -94,6 +125,15 @@ type Options struct {
 	// SkewTolerance widens the start of the window to absorb host/SIEM clock
 	// skew. Default 0 (strict: nothing before T0 counts).
 	SkewTolerance time.Duration
+	// MarkerRequiredIDs lists expected event ids whose telemetry carries process
+	// lineage (Sysmon "1", Windows "4688"). For a run that has an implant marker,
+	// an event with one of these ids counts only if it carries the marker: process
+	// creation fires constantly on any host, so without it ambient activity
+	// inside the window would pass as detection. Empty (default) keeps
+	// host + window attribution for every id. Enable it only where the SIEM
+	// really keeps parent-process text in the raw message, or runs will read as
+	// false misses.
+	MarkerRequiredIDs []string
 	// MaxResults caps events fetched per query (scope.max_events_per_campaign).
 	MaxResults int
 	// Now overrides the clock (tests).
@@ -137,7 +177,7 @@ func (c *Correlator) Correlate(ctx context.Context, req Request) (*storage.Verdi
 	var out Outcome
 	var query string
 	if req.ExecutionFailed {
-		out = Outcome{Verdict: VerdictInconclusive, MissingIDs: expected,
+		out = Outcome{Verdict: VerdictInconclusive, MissingIDs: expected, Attribution: AttributionWindow,
 			Reason: "execution failed; nothing to measure"}
 	} else {
 		res, err := c.siem.QueryEvents(ctx, req.TargetHost, expected,
@@ -153,11 +193,15 @@ func (c *Correlator) Correlate(ctx context.Context, req Request) (*storage.Verdi
 		CampaignID: req.CampaignID, TechniqueID: req.Inject.TechniqueID, InjectID: req.Inject.ID,
 		TargetHost: req.TargetHost, T0: req.T0, TQueried: now, Verdict: out.Verdict,
 		MTTDSeconds: out.MTTDSeconds, SIEMQuery: query,
-		EventsFound: eventsJSON(out.Matched),
+		EventsFound: eventsJSON(out.Matched, req.Marker),
 		EventsExpected: map[string]any{
 			"event_ids": expected, "window_seconds": req.Inject.DetectionWindowSeconds,
 			"found_ids": nonNil(out.FoundIDs), "missing_ids": nonNil(out.MissingIDs), "reason": out.Reason,
+			"attribution": out.Attribution, "marker_events": out.MarkerEvents,
 		},
+	}
+	if req.Marker != "" {
+		v.EventsExpected["marker"] = req.Marker
 	}
 	if err := c.store.InsertVerdict(ctx, v); err != nil {
 		return nil, fmt.Errorf("%s: store verdict: %w", op, err)
@@ -178,12 +222,21 @@ func Evaluate(req Request, expected []string, windowEnd, now time.Time, opt Opti
 		want[id] = true
 	}
 	lo := req.T0.Add(-opt.SkewTolerance)
+	strict := map[string]bool{}
+	if strings.TrimSpace(req.Marker) != "" {
+		for _, id := range opt.MarkerRequiredIDs {
+			strict[strings.TrimSpace(id)] = true
+		}
+	}
 	earliest := map[string]time.Time{}
 	var matched []siem.Event
 	for _, e := range res.Events {
 		if !want[e.EventID] || e.Timestamp.Before(lo) || e.Timestamp.After(windowEnd) ||
 			!sameHost(e.Host, req.TargetHost) {
 			continue
+		}
+		if strict[e.EventID] && !HasMarker(e, req.Marker) {
+			continue // lineage-bearing event of some other process: ambient, not this run
 		}
 		matched = append(matched, e)
 		if t, ok := earliest[e.EventID]; !ok || e.Timestamp.Before(t) {
@@ -192,7 +245,15 @@ func Evaluate(req Request, expected []string, windowEnd, now time.Time, opt Opti
 	}
 	sort.Slice(matched, func(i, j int) bool { return matched[i].Timestamp.Before(matched[j].Timestamp) })
 
-	out := Outcome{Matched: matched}
+	out := Outcome{Matched: matched, Attribution: AttributionWindow}
+	for _, e := range matched {
+		if HasMarker(e, req.Marker) {
+			out.MarkerEvents++
+		}
+	}
+	if out.MarkerEvents > 0 {
+		out.Attribution = AttributionMarker
+	}
 	var first *time.Time
 	for _, id := range expected {
 		if t, ok := earliest[id]; ok {
@@ -288,13 +349,16 @@ func nonNil(s []string) []string {
 	return s
 }
 
-func eventsJSON(evs []siem.Event) []any {
+func eventsJSON(evs []siem.Event, marker string) []any {
 	out := make([]any, 0, len(evs))
 	for _, e := range evs {
 		m := map[string]any{"event_id": e.EventID, "event_type": e.EventType, "host": e.Host,
 			"timestamp": e.Timestamp.UTC().Format(time.RFC3339), "raw": e.Raw}
 		if e.User != nil {
 			m["user"] = *e.User
+		}
+		if HasMarker(e, marker) {
+			m["marker"] = true
 		}
 		out = append(out, m)
 	}

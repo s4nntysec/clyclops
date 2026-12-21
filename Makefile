@@ -11,6 +11,7 @@ test-go:
 
 # Storage integration tests need a THROWAWAY database whose name contains "test"
 # (they drop the public schema): CYCLOPS_TEST_DB_URL=postgres://.../cyclops_test
+# With that variable set run `go test -p 1 ./...`: packages would otherwise wipe the same schema in parallel.
 test-web:
 	cd web && npm run typecheck && npm run test:reducers && npm run test:i18n
 

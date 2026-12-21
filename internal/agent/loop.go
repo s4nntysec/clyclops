@@ -18,10 +18,76 @@ var blastRank = map[string]int{"low": 1, "medium": 2, "high": 3}
 
 type usage struct {
 	Steps, Calls, Rejected, Failures int
+	TokensIn, TokensOut, MaxCall     int    // LLM tokens; MaxCall is the largest single call so far
+	Summary                          string // deterministic end-of-mission report
 }
 
 func (u usage) m() map[string]any {
-	return map[string]any{"steps": u.Steps, "planner_calls": u.Calls, "rejected_decisions": u.Rejected, "consecutive_failures": u.Failures}
+	out := map[string]any{"steps": u.Steps, "planner_calls": u.Calls, "rejected_decisions": u.Rejected, "consecutive_failures": u.Failures,
+		"tokens_in": u.TokensIn, "tokens_out": u.TokensOut, "tokens_total": u.TokensIn + u.TokensOut}
+	if u.Summary != "" {
+		out["summary"] = u.Summary
+	}
+	return out
+}
+
+// addTokens accounts one planner call.
+func (u *usage) addTokens(t Tokens) {
+	u.TokensIn += t.In
+	u.TokensOut += t.Out
+	if n := t.In + t.Out; n > u.MaxCall {
+		u.MaxCall = n
+	}
+}
+
+// tokensExhausted reports whether another planner call could cross the cap: the
+// largest call so far is the reserve, so the budget is never overshot by a call
+// the mission already knows is that big.
+func (u usage) tokensExhausted(max int) bool {
+	if max <= 0 {
+		return false
+	}
+	spent := u.TokensIn + u.TokensOut
+	return spent >= max || (u.MaxCall > 0 && spent+u.MaxCall > max)
+}
+
+// summarize writes the end-of-mission report from facts only (no LLM call, so
+// it exists even when the token budget is spent).
+func summarize(history []StepRecord, u usage, reason string) string {
+	counts := map[string]int{}
+	gaps := map[string]int{}
+	for _, h := range history {
+		counts[h.Outcome]++
+		for _, g := range h.GapTypes {
+			gaps[g]++
+		}
+	}
+	parts := []string{}
+	for _, k := range []string{"detected", "partial", "miss", "inconclusive", "dry_run", "skipped", "error"} {
+		if counts[k] > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", counts[k], k))
+		}
+	}
+	s := fmt.Sprintf("%d step(s)", len(history))
+	if len(parts) > 0 {
+		s += ": " + strings.Join(parts, ", ")
+	}
+	if len(gaps) > 0 {
+		keys := make([]string, 0, len(gaps))
+		for k := range gaps {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		g := make([]string, 0, len(keys))
+		for _, k := range keys {
+			g = append(g, fmt.Sprintf("%d %s", gaps[k], k))
+		}
+		s += "; gaps found: " + strings.Join(g, ", ")
+	}
+	if t := u.TokensIn + u.TokensOut; t > 0 {
+		s += fmt.Sprintf("; %d LLM tokens", t)
+	}
+	return s + ". Ended: " + truncate(reason, 160)
 }
 
 // eligible computes the only injects the planner may pick: approved, within the
@@ -45,6 +111,34 @@ func (m *Manager) eligible(b Budget, platform string, runs map[string]int, last 
 	return out
 }
 
+// applyFrontier narrows and orders the eligible candidates by the open coverage
+// cells of the target. An inject appears once, at its best cell. It returns the
+// candidates (at most FrontierTop) and the number of open cells.
+func (m *Manager) applyFrontier(ctx context.Context, mis *storage.Mission, platform string, eligible []Candidate) ([]Candidate, int, error) {
+	cells, err := m.opt.Frontier.Frontier(ctx, mis.TargetHost, platform, mis.Goal, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	byID := make(map[string]Candidate, len(eligible))
+	for _, c := range eligible {
+		byID[c.ID] = c
+	}
+	out := make([]Candidate, 0, len(eligible))
+	for _, cell := range cells {
+		for _, id := range cell.InjectIDs {
+			if c, ok := byID[id]; ok {
+				c.Frontier = string(cell.State)
+				out = append(out, c)
+				delete(byID, id)
+			}
+		}
+	}
+	if len(out) > m.opt.FrontierTop {
+		out = out[:m.opt.FrontierTop]
+	}
+	return out, len(cells), nil
+}
+
 func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 	var (
 		u       usage
@@ -55,9 +149,11 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 		actor   = orchestrator.Actor{Username: "agent:" + mis.ID.String()[:8], Role: "operator"}
 	)
 	finish := func(status, reason string) {
+		u.Summary = summarize(history, u, reason)
 		// Use a fresh context: the mission context may already be cancelled.
 		fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		m.closeIntents(fctx, mis.ID, "mission "+status)
 		err := m.st.FinishMission(fctx, mis.ID, status, reason, u.m())
 		if err != nil && !errors.Is(err, storage.ErrNotPending) {
 			slog.Warn("agent: finish mission", "mission", mis.ID, "err", err)
@@ -89,21 +185,38 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 		case u.Calls >= b.MaxPlannerCalls:
 			finish(StatusExhausted, "planner call budget used")
 			return
+		case u.tokensExhausted(b.MaxTokens):
+			finish(StatusExhausted, "token budget used")
+			return
 		case u.Failures >= b.MaxFailures:
 			finish(StatusError, "too many consecutive failures")
 			return
 		}
 		cands := m.eligible(b, platform, runs, last)
+		openCells, frontierOn := 0, false
+		if m.opt.Frontier != nil {
+			if fc, n, err := m.applyFrontier(ctx, mis, platform, cands); err != nil {
+				// Advisory only: without the frontier the mission falls back to the full eligible list.
+				slog.Warn("agent: coverage frontier unavailable; planning over the full catalog", "mission", mis.ID, "err", err)
+			} else {
+				cands, openCells, frontierOn = fc, n, true
+			}
+		}
 		if len(cands) == 0 {
-			m.recordStop(ctx, mis, seq, "no eligible inject left within the budget")
-			finish(StatusCompleted, "no eligible inject left")
+			why := "no eligible inject left within the budget"
+			if frontierOn && openCells == 0 {
+				why = "coverage frontier is closed: no open cell left on this host"
+			}
+			m.recordStop(ctx, mis, seq, why)
+			finish(StatusCompleted, why)
 			return
 		}
 		st := State{Goal: mis.Goal, TargetHost: mis.TargetHost, Mode: mis.Mode, StepsLeft: b.MaxSteps - u.Steps,
 			CallsLeft: b.MaxPlannerCalls - u.Calls, SecondsLeft: int(deadline.Sub(m.opt.Now()).Seconds()),
-			Candidates: cands, History: history}
+			OpenCells: openCells, Candidates: cands, History: history}
 		d, err := m.planner.Next(ctx, st)
 		u.Calls++
+		u.addTokens(d.Tokens) // spent even when the answer is unusable
 		if ctx.Err() != nil {
 			continue // handled at the top
 		}
@@ -139,7 +252,41 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 			continue
 		}
 
-		rec := m.runStep(ctx, mis, actor, seq, *pick, d.Rationale)
+		// Admission: the decision becomes a ledger row before anything runs. A
+		// duplicate (another active intent for this host+inject) or a ledger
+		// failure means "do not run": the audit trail is not optional.
+		bg := context.WithoutCancel(ctx)
+		in := &storage.Intent{MissionID: mis.ID, Seq: seq, InjectID: pick.ID, TechniqueID: pick.TechniqueID,
+			TargetHost: mis.TargetHost, Rationale: truncate(d.Rationale, 500)}
+		if err := m.st.InsertIntent(ctx, in); err != nil {
+			u.Rejected++
+			u.Failures++
+			act := "mission_intent_failed"
+			if errors.Is(err, storage.ErrDuplicate) {
+				act = "mission_intent_duplicate"
+			}
+			slog.Warn("agent: intent not admitted", "mission", mis.ID, "inject", pick.ID, "err", err)
+			m.audit(ctx, mis.ID, act, "agent", map[string]any{"inject_id": pick.ID})
+			m.persist(ctx, mis, u)
+			continue
+		}
+		claimed, err := m.st.ClaimIntent(ctx, mis.ID, "agent:"+mis.ID.String()[:8])
+		if err != nil {
+			_ = m.st.FinishIntent(bg, in.ID, "cancelled", "claim failed")
+			u.Failures++
+			slog.Warn("agent: claim intent", "mission", mis.ID, "err", err)
+			m.persist(ctx, mis, u)
+			continue
+		}
+
+		rec := m.runStep(ctx, mis, actor, seq, *pick, d.Rationale, claimed.ID)
+		status := "done"
+		if rec.Outcome == "error" || rec.Outcome == "skipped" {
+			status = "failed"
+		}
+		if err := m.st.FinishIntent(bg, claimed.ID, status, rec.Outcome); err != nil && !errors.Is(err, storage.ErrNotPending) {
+			slog.Warn("agent: finish intent", "mission", mis.ID, "err", err)
+		}
 		u.Steps++
 		seq++
 		runs[pick.ID]++
@@ -168,7 +315,7 @@ func (m *Manager) recordStop(ctx context.Context, mis *storage.Mission, seq int,
 }
 
 // runStep submits one campaign and waits for its end.
-func (m *Manager) runStep(ctx context.Context, mis *storage.Mission, actor orchestrator.Actor, seq int, c Candidate, why string) StepRecord {
+func (m *Manager) runStep(ctx context.Context, mis *storage.Mission, actor orchestrator.Actor, seq int, c Candidate, why string, intentID uuid.UUID) StepRecord {
 	rec := StepRecord{Seq: seq, InjectID: c.ID, Technique: c.TechniqueID, Outcome: "error"}
 	inj := c.ID
 	step := &storage.MissionStep{MissionID: mis.ID, Seq: seq, Action: ActionRun, InjectID: &inj, Rationale: truncate(why, 500)}
@@ -183,6 +330,9 @@ func (m *Manager) runStep(ctx context.Context, mis *storage.Mission, actor orche
 		return rec
 	}
 	step.CampaignID = &res.Campaign.ID
+	if err := m.st.AttachIntentCampaign(bg, intentID, res.Campaign.ID); err != nil {
+		slog.Warn("agent: attach campaign to intent", "mission", mis.ID, "err", err)
+	}
 	if err := m.st.InsertMissionStep(bg, step); err != nil {
 		slog.Warn("agent: record step", "mission", mis.ID, "err", err)
 	}

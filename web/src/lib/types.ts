@@ -97,12 +97,12 @@ export type SSEEvent =
 
 export interface MissionBudget {
   max_steps: number; max_duration_seconds: number; max_planner_calls: number
-  max_repeats_per_inject: number; max_consecutive_failures: number; max_blast_radius: 'low' | 'medium'
+  max_repeats_per_inject: number; max_consecutive_failures: number; max_blast_radius: 'low' | 'medium'; max_tokens: number
 }
 export interface Mission {
   id: string; goal: string; target_host: string; mode: 'execute' | 'measure'; dry_run: boolean; planner: string
   status: 'running' | 'completed' | 'exhausted' | 'aborted' | 'error'; stop_reason: string | null
-  budget: Partial<MissionBudget>; usage: Record<string, number>; initiated_by: string; created_at: string; updated_at: string
+  budget: Partial<MissionBudget>; usage: Record<string, number> & { summary?: string }; initiated_by: string; created_at: string; updated_at: string
 }
 export interface MissionStep {
   seq: number; action: 'run' | 'stop'; inject_id: string | null; rationale: string
@@ -112,3 +112,28 @@ export interface MissionStep {
 export interface GraphNode { id: string; type: 'mission' | 'step' | 'verdict' | 'gap' | 'sigma'; label: string; status?: string; data?: Record<string, unknown> }
 export interface GraphEdge { from: string; to: string; label?: string }
 export interface MissionGraph { nodes: GraphNode[]; edges: GraphEdge[] }
+
+// ---- detection-coverage frontier (internal/coverage) ----
+export type CellState = 'untested' | 'tested_detected' | 'tested_gap' | 'fixed' | 'stale'
+export interface CoverageCell {
+  host: string; technique_id: string; technique_name: string; tactic: string; data_source: string
+  state: CellState; last_verdict?: string; last_campaign_id?: string
+  last_tested?: string; next_due?: string; attempts: number; inject_ids: string[]; open: boolean
+}
+export interface CoverageSummary {
+  total: number; untested: number; detected: number; gap: number; fixed: number; stale: number; open: number; coverage_pct: number
+}
+export interface HostCoverage { host: string; platform: string; summary: CoverageSummary; cells: CoverageCell[] }
+export interface CoverageResponse { hosts: HostCoverage[]; tactics: string[] }
+
+export type RetestStatus = 'pending' | 'running' | 'fixed' | 'still_gap' | 'inconclusive' | 'cancelled' | 'error'
+export interface Retest {
+  id: string; sigma_rule_id: string; gap_id: string; inject_id: string; technique_id: string; target_host: string
+  status: RetestStatus; last_result: string | null; attempts: number; not_before: string
+  campaign_id: string | null; baseline_campaign_id: string; note: string; created_at: string; finished_at: string | null
+}
+export interface RetestMetrics {
+  pending: number; running: number; fixed: number; still_gap: number; inconclusive: number
+  mean_seconds_to_close: number | null; regressions: number
+}
+export interface RetestsResponse { items: Retest[]; metrics: RetestMetrics }

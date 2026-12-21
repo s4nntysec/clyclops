@@ -181,3 +181,86 @@ type CatalogInject struct {
 	Approved   bool
 	CreatedAt  time.Time
 }
+
+// Asset is a host the coverage frontier tracks (mirrors the canary scope and,
+// later, the ThreatOps endpoint inventory).
+type Asset struct {
+	ID        uuid.UUID
+	Name      string
+	Platform  string
+	Source    string // scope|openaev
+	LastSeen  time.Time
+	CreatedAt time.Time
+}
+
+// CoverageCell is the tested state of one (asset, technique, data source).
+// "stale" is never stored: it is derived from NextDue when read.
+type CoverageCell struct {
+	ID             uuid.UUID
+	AssetID        uuid.UUID
+	AssetName      string // filled on reads (join)
+	TechniqueID    string
+	DataSource     string
+	State          string // untested|tested_detected|tested_gap|fixed
+	LastVerdict    *string
+	LastCampaignID *uuid.UUID
+	LastTested     *time.Time
+	NextDue        *time.Time
+	Attempts       int
+	UpdatedAt      time.Time
+}
+
+// Intent is one decision of a mission ("run InjectID on TargetHost"), tracked
+// from admission to outcome.
+type Intent struct {
+	ID          uuid.UUID
+	MissionID   uuid.UUID
+	Seq         int
+	InjectID    string
+	TechniqueID string
+	TargetHost  string
+	Priority    int // 1 (low) .. 10 (high)
+	Rationale   string
+	Status      string // queued|claimed|done|failed|cancelled
+	CampaignID  *uuid.UUID
+	Outcome     *string
+	ClaimedBy   *string
+	ClaimedAt   *time.Time
+	FinishedAt  *time.Time
+	CreatedAt   time.Time
+}
+
+// Retest re-measures a gap after the Sigma rule written for it was promoted.
+type Retest struct {
+	ID                 uuid.UUID
+	SigmaRuleID        uuid.UUID
+	GapID              uuid.UUID
+	BaselineCampaignID uuid.UUID
+	InjectID           string
+	TechniqueID        string
+	TargetHost         string
+	Mode               string
+	Status             string // pending|running|fixed|still_gap|inconclusive|cancelled|error
+	LastResult         *string
+	Attempts           int
+	NotBefore          time.Time
+	CampaignID         *uuid.UUID
+	Note               string
+	CreatedAt          time.Time
+	StartedAt          *time.Time
+	FinishedAt         *time.Time
+}
+
+// RetestCandidate is an unresolved gap whose rule was promoted and which has no retest yet.
+type RetestCandidate struct {
+	GapID, RuleID, BaselineCampaignID uuid.UUID
+	InjectID, TechniqueID, Host, Mode string
+	PromotedAt                        time.Time
+}
+
+// RetestMetrics summarizes the retest loop.
+type RetestMetrics struct {
+	Pending, Running, Fixed, StillGap, Inconclusive int
+	MeanSecondsToClose                              *float64 // gap created -> retest fixed
+	Regressions                                     int      // fixed, then a later real run was partial/miss again
+}

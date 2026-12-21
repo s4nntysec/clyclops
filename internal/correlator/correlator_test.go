@@ -372,3 +372,138 @@ func TestDefaultsApplied(t *testing.T) {
 		t.Error("default clock wrong")
 	}
 }
+
+// ---- implant marker attribution ----
+
+const testMarker = "oaev-implant-6027c0a6-b6aa-5b8c-8d3d-acbb26a13b95-agent-"
+
+func evRaw(id string, after time.Duration, raw map[string]any) siem.Event {
+	e := ev(id, after)
+	e.Raw = raw
+	return e
+}
+
+func TestMarkerAttributesEvidenceWithoutChangingTheVerdict(t *testing.T) {
+	q := qr(
+		evRaw("4688", 10*time.Second, map[string]any{"rawEventMsg": "Creator Process: C:\\x\\" + testMarker + "9f3.exe -> whoami"}),
+		evRaw("4104", 12*time.Second, map[string]any{"rawEventMsg": "script block with no lineage"}),
+	)
+	r := newRig(q, closed)
+	rq := req()
+	rq.Marker = testMarker
+	v, err := r.c.Correlate(context.Background(), rq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Verdict != VerdictDetected {
+		t.Fatalf("verdict = %s", v.Verdict)
+	}
+	if v.EventsExpected["attribution"] != AttributionMarker || v.EventsExpected["marker_events"] != 1 || v.EventsExpected["marker"] != testMarker {
+		t.Errorf("expected = %v", v.EventsExpected)
+	}
+	marked := 0
+	for _, e := range v.EventsFound {
+		if e.(map[string]any)["marker"] == true {
+			marked++
+		}
+	}
+	if marked != 1 {
+		t.Errorf("marked events = %d", marked)
+	}
+}
+
+// With no event carrying the marker the verdict is unchanged (the SIEM may not
+// record process lineage at all) and the evidence says so.
+func TestNoMarkerEventKeepsWindowAttributionAndVerdict(t *testing.T) {
+	r := newRig(qr(ev("4688", 10*time.Second), ev("4104", 12*time.Second)), closed)
+	rq := req()
+	rq.Marker = testMarker
+	v, _ := r.c.Correlate(context.Background(), rq)
+	if v.Verdict != VerdictDetected || v.EventsExpected["attribution"] != AttributionWindow || v.EventsExpected["marker_events"] != 0 {
+		t.Errorf("%s %v", v.Verdict, v.EventsExpected)
+	}
+	// A miss stays a miss with a marker present in the request.
+	r = newRig(qr(), closed)
+	v, _ = r.c.Correlate(context.Background(), rq)
+	if v.Verdict != VerdictMiss || v.EventsExpected["attribution"] != AttributionWindow {
+		t.Errorf("%s %v", v.Verdict, v.EventsExpected)
+	}
+}
+
+func TestMarkerMatchIsCaseInsensitiveAndIgnoresNonText(t *testing.T) {
+	e := siem.Event{Raw: map[string]any{"n": 42, "msg": "X " + strings.ToUpper(testMarker) + "abc"}}
+	if !HasMarker(e, testMarker) {
+		t.Error("case-insensitive match failed")
+	}
+	if HasMarker(e, "") || HasMarker(siem.Event{Raw: map[string]any{"n": 1}}, testMarker) || HasMarker(siem.Event{}, testMarker) {
+		t.Error("false positive")
+	}
+	// A different inject's marker must not match.
+	if HasMarker(e, "oaev-implant-00000000-0000-0000-0000-000000000000-agent-") {
+		t.Error("another run's marker matched")
+	}
+}
+
+func TestEventOutsideTheWindowNeverGainsMarkerAttribution(t *testing.T) {
+	late := evRaw("4688", 20*time.Minute, map[string]any{"rawEventMsg": testMarker})
+	r := newRig(qr(late), closed)
+	rq := req()
+	rq.Marker = testMarker
+	v, _ := r.c.Correlate(context.Background(), rq)
+	if v.Verdict != VerdictMiss || v.EventsExpected["marker_events"] != 0 {
+		t.Errorf("%s %v", v.Verdict, v.EventsExpected)
+	}
+}
+
+// ---- strict marker mode (Sysmon "1" / 4688 carry parent-process lineage) ----
+
+func sysmonSpec() catalog.InjectSpec {
+	return catalog.InjectSpec{ID: "win-whoami", TechniqueID: "T1033", ExpectedEventIDs: []string{"1", "4688"}, DetectionWindowSeconds: 300}
+}
+
+func strictRig(res *siem.QueryResult, ids ...string) *rig {
+	r := &rig{s: &fakeSIEM{res: res}, st: &fakeStore{}, au: &fakeAudit{}}
+	r.c = New(r.s, r.st, r.au, Options{Now: func() time.Time { return t0.Add(closed) }, MarkerRequiredIDs: ids})
+	return r
+}
+
+func TestStrictModeIgnoresAmbientProcessCreation(t *testing.T) {
+	ambient := evRaw("1", 20*time.Second, map[string]any{"rawEventMsg": "ParentImage: C:\\Windows\\explorer.exe"})
+	ambient2 := evRaw("4688", 21*time.Second, map[string]any{"rawEventMsg": "Creator Process Name: C:\\Windows\\System32\\svchost.exe"})
+	rq := Request{CampaignID: uuid.New(), Inject: sysmonSpec(), TargetHost: "canary-01", T0: t0, Marker: testMarker}
+
+	// Without strict mode, ambient events pass as detection (status quo, host + window).
+	v, _ := strictRig(qr(ambient, ambient2)).c.Correlate(context.Background(), rq)
+	if v.Verdict != VerdictDetected {
+		t.Fatalf("default mode changed: %s", v.Verdict)
+	}
+	// Strict: neither event carries the marker, so nothing was proven.
+	v, _ = strictRig(qr(ambient, ambient2), "1", "4688").c.Correlate(context.Background(), rq)
+	if v.Verdict != VerdictMiss || v.EventsExpected["marker_events"] != 0 {
+		t.Errorf("strict verdict = %s %v", v.Verdict, v.EventsExpected)
+	}
+}
+
+func TestStrictModeAcceptsTheRunsOwnLineage(t *testing.T) {
+	own := evRaw("1", 5*time.Second, map[string]any{"rawEventMsg": "ParentImage: C:\\Temp\\" + testMarker + "42.exe"})
+	noise := evRaw("1", 6*time.Second, map[string]any{"rawEventMsg": "ParentImage: explorer.exe"})
+	rq := Request{CampaignID: uuid.New(), Inject: sysmonSpec(), TargetHost: "canary-01", T0: t0, Marker: testMarker}
+	// Only id "1" is lineage-bearing here: 4688 stays host + window.
+	v, _ := strictRig(qr(noise, own, ev("4688", 7*time.Second)), "1").c.Correlate(context.Background(), rq)
+	if v.Verdict != VerdictDetected || len(v.EventsFound) != 2 || *v.MTTDSeconds != 5 {
+		t.Errorf("verdict=%s found=%d mttd=%v", v.Verdict, len(v.EventsFound), v.MTTDSeconds)
+	}
+	// One lineage id proven, the other absent: partial, as always.
+	v, _ = strictRig(qr(own), "1").c.Correlate(context.Background(), rq)
+	if v.Verdict != VerdictPartial {
+		t.Errorf("verdict = %s", v.Verdict)
+	}
+}
+
+func TestStrictModeNeedsAMarker(t *testing.T) {
+	rq := Request{CampaignID: uuid.New(), Inject: sysmonSpec(), TargetHost: "canary-01", T0: t0} // measure mode: no marker
+	v, _ := strictRig(qr(ev("1", 5*time.Second), ev("4688", 6*time.Second)), "1", "4688").c.Correlate(context.Background(), rq)
+	if v.Verdict != VerdictDetected {
+		t.Errorf("without a marker strict mode must not apply: %s", v.Verdict)
+	}
+}

@@ -112,7 +112,7 @@ func (a *api) missionGraph(w http.ResponseWriter, r *http.Request) {
 func evidence(v *storage.Verdict) map[string]any {
 	d := map[string]any{"verdict_id": v.ID.String(), "target_host": v.TargetHost, "t0": v.T0, "t_queried": v.TQueried,
 		"mttd_seconds": v.MTTDSeconds, "siem_query": v.SIEMQuery, "events_found": len(v.EventsFound)}
-	for _, k := range []string{"event_ids", "found_ids", "missing_ids", "window_seconds", "reason"} {
+	for _, k := range []string{"event_ids", "found_ids", "missing_ids", "window_seconds", "reason", "attribution", "marker_events"} {
 		if x, ok := v.EventsExpected[k]; ok {
 			d[k] = x
 		}
@@ -124,7 +124,7 @@ func evidence(v *storage.Verdict) map[string]any {
 			continue
 		}
 		row := map[string]any{}
-		for _, k := range []string{"event_id", "event_type", "host", "timestamp", "user"} {
+		for _, k := range []string{"event_id", "event_type", "host", "timestamp", "user", "marker"} {
 			if x, ok := m[k]; ok {
 				row[k] = x
 			}

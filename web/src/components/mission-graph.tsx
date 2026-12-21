@@ -22,7 +22,8 @@ function Evidence({ n }: { n: GraphNode }) {
   if (n.type === 'verdict') {
     rows.push(['Expected events', list(d.event_ids)], ['Found', list(d.found_ids)], ['Missing', list(d.missing_ids)],
       ['Window', `${d.window_seconds ?? '—'} s`], ['MTTD', d.mttd_seconds == null ? '—' : `${d.mttd_seconds} s`],
-      ['Host', String(d.target_host ?? '—')], ['Matched events', String(d.events_found ?? 0)], ['Reason', String(d.reason ?? '—')])
+      ['Host', String(d.target_host ?? '—')], ['Matched events', String(d.events_found ?? 0)],
+      ['Attribution', d.attribution === 'marker' ? `Implant marker (${d.marker_events ?? 0} event(s) tied to this run)` : 'Host + time window only'], ['Reason', String(d.reason ?? '—')])
   } else if (n.type === 'step') {
     rows.push(['Why this inject', String(d.why ?? '—')], ['Technique', String(d.technique_id ?? '—')])
   } else if (n.type === 'gap') {
@@ -30,14 +31,14 @@ function Evidence({ n }: { n: GraphNode }) {
   } else if (n.type === 'mission') {
     rows.push(['Host', String(d.target_host ?? '—')], ['Planner', String(d.planner ?? '—')], ['Mode', `${d.mode}${d.dry_run ? ' (dry run)' : ''}`])
   } else rows.push(['Status', n.status ?? '—'])
-  const events = Array.isArray(d.events) ? (d.events as Record<string, string>[]) : []
+  const events = Array.isArray(d.events) ? (d.events as Record<string, string | boolean>[]) : []
   return (
     <div className="space-y-2 text-sm">
       <div className="font-medium">{n.label}</div>
       <dl className="grid grid-cols-[8rem_1fr] gap-x-3 gap-y-1">{rows.map(([k, v]) => (<div key={k} className="contents"><dt className="text-muted-foreground">{k}</dt><dd className="break-words">{v}</dd></div>))}</dl>
       {n.type === 'verdict' && events.length > 0 && (
         <div><div className="mb-1 text-muted-foreground">Evidence (event headers only)</div>
-          <ul className="space-y-0.5 font-mono text-xs">{events.map((e, i) => <li key={i}>{e.timestamp} · {e.event_id} · {e.host}{e.user ? ` · ${e.user}` : ''}</li>)}</ul></div>)}
+          <ul className="space-y-0.5 font-mono text-xs">{events.map((e, i) => <li key={i}>{e.timestamp} · {e.event_id} · {e.host}{e.user ? ` · ${e.user}` : ''}{e.marker ? ' · ✓ marker' : ''}</li>)}</ul></div>)}
       {n.type === 'verdict' && !!d.siem_query && (
         <details><summary className="cursor-pointer text-muted-foreground">SIEM query used</summary>
           <pre className="mt-1 max-h-48 overflow-auto rounded bg-muted p-2 text-xs">{String(d.siem_query)}</pre></details>)}

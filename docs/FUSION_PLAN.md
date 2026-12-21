@@ -140,16 +140,35 @@ confirmar com o SOC quais campos o FortiSIEM guarda (processo pai, linha de coma
 - UI: matriz ATT&CK × host colorida por célula (evolui a tela de Técnicas).
 - *Aceite:* uma missão em dry-run fecha células e a matriz muda; nenhum inject repetido sem motivo.
 
+> **Status: implementada** (migração `000005`, pacote `internal/coverage`, `GET /api/v1/coverage`, tela `/coverage/`). Desvios do desenho acima:
+> - `stale` não é gravado: é derivado de `next_due` na leitura (TTL padrão 30 dias, `CYCLOPS_COVERAGE_TTL_HOURS`).
+> - Só células já medidas existem no banco; o universo de células vem do catálogo aprovado × plataforma do host. Mudar o catálogo não exige migração.
+> - Uma lacuna só reabre após `CYCLOPS_COVERAGE_RETEST_HOURS` (padrão 24 h) e no máximo 3 tentativas: remedir um *miss* sem que nada tenha mudado não acrescenta informação. A Fase 5 vai reabrir por sinal (Sigma promovida).
+> - **Dry-run não fecha célula** (não produz veredito). O aceite vale para `measure`/`execute`.
+> - O veredito é por campanha, então vale para todas as fontes de dados do inject. A granularidade por fonte depende do collector da Fase 2.
+> - O agente só é *estreitado e ordenado* pela frontier; escopo, catálogo aprovado, blast radius e orçamento continuam sendo calculados antes e nunca dependem dela.
+
 **Fase 2 — Juiz preciso: collector FortiSIEM.**
 - Correlacionar pelo **marcador do implant** (processo pai `oaev-implant-<inject>-agent-<agent>`) quando o SIEM tiver o campo; senão, fallback atual (host+janela).
 - Registrar-se no OpenAEV como *collector* e responder as expectations (`is_success`, `metadata` com id do alerta), para o resultado também aparecer **dentro do ThreatOps**.
 - *Aceite:* mesmo teste gera veredito igual no CyclOps e na expectation do OpenAEV; falsos "miss" por janela caem.
 - *Risco:* o OpenAEV CE pode limitar collectors custom (**inferência**: verificar na instância real).
 
+> **Status: implementada** (contra o `main` mais recente do OpenAEV, lido no código-fonte; **não testada contra uma instância real**). Ambiente informado: Sysmon, syslog e FortiSIEM.
+> - **Marcador:** `oaev-implant-<atomic_testing_id>-agent-` é derivado do `FireInject`, passa ao correlator e rotula a evidência (`attribution: marker|window`, `marker_events`, `marker: true` por evento; visível no grafo da missão). Só `rawEventMsg` e demais campos de texto do evento são inspecionados; a consulta ao FortiSIEM não mudou.
+> - **Modo estrito (opt-in):** `CYCLOPS_MARKER_REQUIRED_EVENT_IDS=1,4688`. Sysmon 1 e 4688 trazem o processo-pai, e criação de processo ocorre o tempo todo em qualquer host; com o modo ligado, esses IDs só contam se o evento trouxer o marcador desta execução. Padrão desligado: se o `rawEventMsg` não trouxer `ParentImage`/`Creator Process Name`, o modo estrito produziria falsos *miss*. Para Linux/syslog não há linhagem garantida, então ficam em host + janela.
+> - **Correção no cliente SIEM:** o `CONTAIN` do FortiSIEM é por substring, então pedir o ID Sysmon `1` trazia `Win-Sysmon-10-…`/`-11-…` rotulados como evidência. Agora o ID precisa casar como token inteiro; eventos que não casam são descartados sem falhar a consulta nem contar para truncamento.
+> - **Collector no OpenAEV:** ligado só com `CYCLOPS_OPENAEV_COLLECTOR_ID` (UUID). Registra `POST /api/collectors`, lê `GET /api/injects/expectations/{collector}` e responde `PUT /api/injects/expectations/{id}` com `{collector_id, is_success, metadata}` (prefixo `/api/tenants/{id}` com `CYCLOPS_OPENAEV_TENANT_ID`). `detected` → sucesso; `partial`/`miss` → falha; `inconclusive` nunca é enviado. Por padrão responde só **LOGGING**: o veredito do CyclOps afirma "os eventos esperados chegaram ao SIEM", não que um alerta disparou; `CYCLOPS_OPENAEV_COLLECTOR_ANSWERS=LOGGING,DETECTION` é decisão sua. Metadata leva só ids e contagens, nunca eventos brutos.
+> - **A validar na instância real:** se o token pode registrar collectors, se as injects criadas por atomic testing têm expectations LOGGING/DETECTION, e se o `rawEventMsg` do FortiSIEM traz o processo-pai.
+
 **Fase 3 — Motor de eventos e intents.**
 - Fila `intents` com admissão, dedup, prioridade; workers (goroutines) reivindicam um intent por vez (`FOR UPDATE SKIP LOCKED`); um host por vez continua valendo.
 - Planner acordado por eventos (veredito, aprovação, fim de campanha), debounce, "0 intents = terminou".
 - *Aceite:* 2 hosts em paralelo, aborto limpo, nada duplicado após reinício.
+
+> **Status: parcial (livro-razão de intents feito; motor orientado a eventos não).**
+> - **Feito:** tabela `mission_intents` (migração 000006). Toda decisão `run` do agente vira um intent `queued` *antes* de existir campanha, é reivindicada (`FOR UPDATE SKIP LOCKED`, ordem prioridade → idade) e fechada com o resultado (`done`/`failed`); a campanha fica ligada ao intent. Índice único parcial impede dois intents ativos para o mesmo (host, inject), mesmo entre missões; se o livro-razão não grava, o passo **não roda** (auditado como `mission_intent_duplicate`/`mission_intent_failed`). Ao fim da missão, ou no `RecoverOrphans` após queda, os intents ativos são cancelados e **nunca reexecutados** (não se sabe se a campanha disparou; disparo nunca é repetido). `GET /api/v1/missions/{id}` devolve `intents`. Dois hosts em paralelo com ledgers isolados estão cobertos por teste.
+> - **Não feito (decisão consciente):** o planner continua síncrono (um intent por rodada, um host por missão); não há intents gerados por veredito/aprovação, debounce nem workers concorrentes por missão. Hoje o ledger tem um intent por vez, então o `SKIP LOCKED` já protege o contrato, mas só passa a valer com mais de um worker. Isso só compensa depois da Fase 5 (retester), que é quem gera intents sem planner.
 
 **Fase 4 — Orçamento e LLM de produção.**
 - Orçamento hierárquico (missão → intent → rodada), tokens/custo, reserva de *wrap-up* com relatório final.
@@ -157,10 +176,21 @@ confirmar com o SOC quais campos o FortiSIEM guarda (processo pai, linha de coma
 - Prompt-cache e compactação do histórico para missões longas.
 - *Aceite:* missão com LLM real termina dentro do teto de custo e gera resumo.
 
+> **Status: parcial (teto de tokens e resumo feitos; perfis, failover e cache não).**
+> - **Feito:** `max_tokens` no orçamento da missão (padrão 100 000, teto 1 000 000). O Anthropic reporta `usage` de cada chamada, inclusive quando a resposta é inutilizável; a missão para como `exhausted` ("token budget used") *antes* de uma chamada que poderia estourar o teto, usando a maior chamada já vista como reserva. Planner heurístico gasta 0 e nunca é limitado. Ao fim, toda missão grava um resumo factual (passos por veredito, tipos de lacuna, tokens) em `usage.summary`, sem chamar LLM, então existe mesmo com o orçamento esgotado. UI mostra tokens e resumo.
+> - **Não feito:** orçamento em dinheiro (exige tabela de preços por modelo, que não vou inventar), orçamento por intent/rodada, perfis de LLM com failover, cota diária, tabela `llm_usage` por chamada, prompt-cache e compactação do histórico (o prompt do sistema é curto demais para cache e o histórico já é limitado pelo teto de passos).
+
 **Fase 5 — Fechar o ciclo (retester).**
 - Quando uma Sigma é `promoted`, agendar reteste do inject; resultado `fixed / still_gap / inconclusive` com controle negativo (reexecutar sem a regra não é possível; usar janela anterior como controle).
 - Métricas: tempo médio para fechar lacuna, taxa de regressão.
 - *Aceite:* uma lacuna real vai de `rule_gap` → Sigma → PR → reteste → `fixed` com trilha de auditoria.
+
+> **Status: implementada** (testada com Postgres real e fakes; não contra OpenAEV/FortiSIEM reais).
+> - **Fluxo:** quando uma regra fica `promoted` (um humano abriu o PR e registrou a URL), cada lacuna não resolvida ligada a ela vira um *retest* (`retests`, migração 000007), com `not_before = promoção + CYCLOPS_RETEST_DELAY_HOURS` (padrão 4h; a regra precisa chegar ao SIEM). O serviço roda a cada minuto: agenda (idempotente), reivindica (`SKIP LOCKED`), submete pelo orquestrador (escopo, catálogo aprovado, aprovação e exclusividade por host valem), e liquida quando a campanha termina.
+> - **Controle:** o baseline é a campanha que gerou a lacuna (só entram baselines reais e concluídos com `partial`/`miss`; `telemetry_gap` fica de fora, regra não conserta fonte de log ausente). `fixed` exige `detected` de execução real; `partial`/`miss` = `still_gap` (remedido após `CYCLOPS_RETEST_AGAIN_HOURS`, até 3 tentativas); dry run, aborto e `inconclusive` não provam nada e são repetidos, nunca contados como progresso. `fixed` resolve a lacuna e a frontier da Fase 1 já vira `fixed` pelo mesmo veredito.
+> - **Segurança:** blast radius acima de `CYCLOPS_RETEST_MAX_BLAST` (padrão medium; high nunca) é cancelado com nota para reteste manual; host ocupado não gasta tentativa; retest órfão por queda antes de ligar a campanha vira `error` e **não** é reexecutado. Cada transição é auditada (`retest_scheduled/launched/fixed/still_gap/...`).
+> - **Métricas e UI:** `GET /api/v1/retests` (lista + tempo médio para fechar + regressões = *fixed* seguido de nova execução real com `miss`/`partial` no mesmo host+inject) e `POST /api/v1/retests/{id}/start` ("a regra já está implantada", operador/admin, auditado). Página Retestes na UI.
+> - **Limite honesto:** "fixed" afirma que os eventos esperados apareceram depois da regra, a mesma leitura do veredito (ver Fase 2); não prova que *a regra Sigma* foi quem gerou o alerta.
 
 **Fase 6 — Aprendizado e operação.**
 - Lições auditáveis entre missões (fonte e confiança), governador de ruído do SOC (limite/hora, janelas, aviso), notificações Teams/Slack, relatório PDF/Markdown, export de *security coverage* (OpenCTI).

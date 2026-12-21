@@ -13,6 +13,7 @@ import (
 	"github.com/soow-sigma/cyclops/internal/auditlog"
 	"github.com/soow-sigma/cyclops/internal/catalog"
 	"github.com/soow-sigma/cyclops/internal/config"
+	"github.com/soow-sigma/cyclops/internal/coverage"
 	"github.com/soow-sigma/cyclops/internal/orchestrator"
 	"github.com/soow-sigma/cyclops/internal/storage"
 )
@@ -31,6 +32,12 @@ type Store interface {
 	GetCampaign(ctx context.Context, id uuid.UUID) (*storage.Campaign, error)
 	GetVerdictByCampaign(ctx context.Context, campaignID uuid.UUID) (*storage.Verdict, error)
 	ListGapsByCampaign(ctx context.Context, campaignID uuid.UUID) ([]storage.Gap, error)
+	// Intent ledger: every "run" decision is admitted, claimed and closed here.
+	InsertIntent(ctx context.Context, i *storage.Intent) error
+	ClaimIntent(ctx context.Context, missionID uuid.UUID, worker string) (*storage.Intent, error)
+	AttachIntentCampaign(ctx context.Context, id, campaignID uuid.UUID) error
+	FinishIntent(ctx context.Context, id uuid.UUID, status, outcome string) error
+	CancelMissionIntents(ctx context.Context, missionID uuid.UUID, reason string) (int, error)
 }
 
 // Runner starts and aborts campaigns (satisfied by *orchestrator.Orchestrator).
@@ -49,6 +56,15 @@ type Auditor interface {
 	Log(ctx context.Context, entityType, entityID, action, actor string, payload map[string]any) (*auditlog.Entry, error)
 }
 
+// Frontier answers which detection-coverage cells are still open on a host
+// (satisfied by *coverage.Service). Optional.
+type Frontier interface {
+	Frontier(ctx context.Context, host, platform, goal string, n int) ([]coverage.Cell, error)
+}
+
+// DefaultFrontierTop is how many candidates the planner sees when a frontier is wired.
+const DefaultFrontierTop = 12
+
 // Options configures a Manager.
 type Options struct {
 	Scope config.ScopeConfig
@@ -61,7 +77,13 @@ type Options struct {
 	// HostPlatform (optional) tells the OS of the target ("windows", "linux"...).
 	// When it answers, only injects for that OS (or "any") are offered.
 	HostPlatform func(ctx context.Context, host string) (string, error)
-	Now          func() time.Time
+	// Frontier (optional) makes the agent close open coverage cells instead of
+	// walking the whole catalog: only injects that can close an open cell are
+	// offered, best cell first, at most FrontierTop of them. It only narrows
+	// and orders the choice; the safety checks never depend on it.
+	Frontier    Frontier
+	FrontierTop int
+	Now         func() time.Time
 }
 
 // StartRequest asks for a mission.
@@ -103,6 +125,9 @@ func New(st Store, run Runner, cat Catalog, p Planner, au Auditor, opt Options) 
 	if opt.MaxMissions <= 0 {
 		opt.MaxMissions = 2
 	}
+	if opt.FrontierTop <= 0 {
+		opt.FrontierTop = DefaultFrontierTop
+	}
 	if opt.Now == nil {
 		opt.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -139,6 +164,7 @@ func NormalizeBudget(b Budget) (Budget, error) {
 	def(&b.MaxPlannerCalls, 20)
 	def(&b.MaxRepeats, 1)
 	def(&b.MaxFailures, 2)
+	def(&b.MaxTokens, DefaultMaxTokens)
 	if b.MaxBlast == "" {
 		b.MaxBlast = "low"
 	}
@@ -153,6 +179,8 @@ func NormalizeBudget(b Budget) (Budget, error) {
 		return b, fmt.Errorf("%w: max_repeats_per_inject must be 1..%d", ErrInvalid, HardMaxRepeats)
 	case b.MaxFailures < 1 || b.MaxFailures > HardMaxFailures:
 		return b, fmt.Errorf("%w: max_consecutive_failures must be 1..%d", ErrInvalid, HardMaxFailures)
+	case b.MaxTokens < 1000 || b.MaxTokens > HardMaxTokens:
+		return b, fmt.Errorf("%w: max_tokens must be 1000..%d", ErrInvalid, HardMaxTokens)
 	case b.MaxBlast != "low" && b.MaxBlast != "medium":
 		return b, fmt.Errorf("%w: max_blast_radius must be low or medium (high is never autonomous)", ErrInvalid)
 	}
@@ -252,6 +280,7 @@ func (m *Manager) Abort(ctx context.Context, id uuid.UUID, actor orchestrator.Ac
 	if err := m.st.FinishMission(ctx, id, StatusAborted, "aborted by "+actor.Username, mis.Usage); err != nil && !errors.Is(err, storage.ErrNotPending) {
 		return err
 	}
+	m.closeIntents(ctx, id, "mission aborted by "+actor.Username)
 	return nil
 }
 
@@ -274,15 +303,27 @@ func (m *Manager) RecoverOrphans(ctx context.Context) (int, error) {
 		}
 		if err := m.st.FinishMission(ctx, mis.ID, StatusError, "process restarted while mission was running", mis.Usage); err == nil {
 			n++
+			// An intent in flight when the process died is closed, never re-run:
+			// whether its campaign fired is unknown, and a fire is never retried.
+			m.closeIntents(ctx, mis.ID, "orphaned: process restarted")
 		}
 	}
 	return n, nil
 }
 
+// closeIntents cancels the still-active intents of a finished mission.
+func (m *Manager) closeIntents(ctx context.Context, id uuid.UUID, reason string) {
+	if n, err := m.st.CancelMissionIntents(context.WithoutCancel(ctx), id, reason); err != nil {
+		slog.Warn("agent: cancel intents", "mission", id, "err", err)
+	} else if n > 0 {
+		m.audit(ctx, id, "mission_intents_cancelled", "agent", map[string]any{"count": n, "reason": reason})
+	}
+}
+
 func budgetMap(b Budget) map[string]any {
 	return map[string]any{"max_steps": b.MaxSteps, "max_duration_seconds": b.MaxDurationSecs,
 		"max_planner_calls": b.MaxPlannerCalls, "max_repeats_per_inject": b.MaxRepeats,
-		"max_consecutive_failures": b.MaxFailures, "max_blast_radius": b.MaxBlast}
+		"max_consecutive_failures": b.MaxFailures, "max_blast_radius": b.MaxBlast, "max_tokens": b.MaxTokens}
 }
 
 func (m *Manager) audit(ctx context.Context, id uuid.UUID, action, actor string, payload map[string]any) {

@@ -96,7 +96,11 @@ type Deps struct {
 	Contracts     Contracts
 	Missions      MissionStore
 	MissionRunner MissionRunner
-	Config        *config.Config
+	// Coverage (optional): the detection-coverage frontier API.
+	Coverage CoverageReader
+	// Retests (optional): the gap retest loop API.
+	Retests RetestStore
+	Config  *config.Config
 	// Stream serves the SSE feed of a campaign ({id} URL param); pass the server's Broker.
 	Stream http.Handler
 	// Health maps a dependency name (database, openaev, siem) to its probe.
@@ -113,6 +117,12 @@ func Register(s *server.Server, d Deps) {
 	s.MountAPI("/campaigns", a.campaignsRouter())
 	if d.Missions != nil && d.MissionRunner != nil {
 		s.MountAPI("/missions", a.missionsRouter())
+	}
+	if d.Coverage != nil {
+		s.MountAPI("/coverage", a.coverageRouter())
+	}
+	if d.Retests != nil {
+		s.MountAPI("/retests", a.retestsRouter())
 	}
 	s.MountAPI("/approvals", a.approvalsRouter())
 	s.MountAPI("/sigma", a.sigmaRouter())

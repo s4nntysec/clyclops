@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -21,10 +22,13 @@ import (
 	"github.com/soow-sigma/cyclops/internal/catalog"
 	"github.com/soow-sigma/cyclops/internal/config"
 	"github.com/soow-sigma/cyclops/internal/correlator"
+	"github.com/soow-sigma/cyclops/internal/coverage"
+	"github.com/soow-sigma/cyclops/internal/expectations"
 	"github.com/soow-sigma/cyclops/internal/gapanalyzer"
 	"github.com/soow-sigma/cyclops/internal/openaev"
 	"github.com/soow-sigma/cyclops/internal/orchestrator"
 	"github.com/soow-sigma/cyclops/internal/planner"
+	"github.com/soow-sigma/cyclops/internal/retest"
 	"github.com/soow-sigma/cyclops/internal/scoreboard"
 	"github.com/soow-sigma/cyclops/internal/server"
 	"github.com/soow-sigma/cyclops/internal/server/handlers"
@@ -48,6 +52,66 @@ func main() {
 	if err := run(ctx, *cfgPath); err != nil {
 		log.Fatalf("cyclops: %v", err)
 	}
+}
+
+// envList reads a comma-separated list; blanks are dropped.
+func envList(name string) []string {
+	var out []string
+	for _, v := range strings.Split(os.Getenv(name), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// openaevReporter enables the write-back of verdicts to OpenAEV expectations
+// when CYCLOPS_OPENAEV_COLLECTOR_ID (a UUID) is set; otherwise it returns nil
+// and CyclOps writes nothing to OpenAEV beyond launching injects.
+//
+//	CYCLOPS_OPENAEV_COLLECTOR_ID      stable UUID of this collector
+//	CYCLOPS_OPENAEV_COLLECTOR_ANSWERS LOGGING (default) or LOGGING,DETECTION
+//	CYCLOPS_OPENAEV_TENANT_ID         only for multi-tenant OpenAEV
+//
+// A registration failure is logged, not fatal: campaigns still run.
+func openaevReporter(ctx context.Context, oaev *openaev.Client) (*expectations.Reporter, error) {
+	id := strings.TrimSpace(os.Getenv("CYCLOPS_OPENAEV_COLLECTOR_ID"))
+	if id == "" {
+		return nil, nil
+	}
+	answers := envList("CYCLOPS_OPENAEV_COLLECTOR_ANSWERS")
+	if len(answers) == 0 {
+		answers = []string{openaev.ExpectationLogging}
+	}
+	spec := openaev.CollectorSpec{ID: id, Name: "CyclOps", Type: "cyclops-fortisiem", Platform: "SIEM",
+		Answers: answers, TenantID: strings.TrimSpace(os.Getenv("CYCLOPS_OPENAEV_TENANT_ID"))}
+	rep, err := expectations.New(oaev, spec)
+	if err != nil {
+		return nil, fmt.Errorf("openaev collector: %w", err)
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := oaev.RegisterCollector(rctx, spec); err != nil {
+		log.Printf("cyclops: openaev collector registration failed (answers may be rejected): %v", err)
+	} else {
+		log.Printf("cyclops: openaev collector registered (answers: %s)", strings.Join(answers, ","))
+	}
+	return rep, nil
+}
+
+// envHours reads a positive whole number of hours; unset or invalid means 0
+// (the package default). An invalid value is logged, never fatal.
+func envHours(name string) time.Duration {
+	v := os.Getenv(name)
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		log.Printf("cyclops: ignoring %s=%q (want a positive number of hours)", name, v)
+		return 0
+	}
+	return time.Duration(n) * time.Hour
 }
 
 func env(name, def string) string {
@@ -97,7 +161,8 @@ func run(ctx context.Context, cfgPath string) error {
 		}
 	}
 	gate := approval.New(st, audit, approval.Options{Policy: approval.Policy{RequireFor: requireFor}})
-	corr := correlator.New(siemClient, st, audit, correlator.Options{IngestionGrace: 30 * time.Second, MaxResults: cfg.Scope.MaxEventsPerCampaign})
+	corr := correlator.New(siemClient, st, audit, correlator.Options{IngestionGrace: 30 * time.Second, MaxResults: cfg.Scope.MaxEventsPerCampaign,
+		MarkerRequiredIDs: envList("CYCLOPS_MARKER_REQUIRED_EVENT_IDS")})
 	gaps := gapanalyzer.New(siemClient, st, audit)
 	writer, err := sigmawriter.New(env("CYCLOPS_TEMPLATES_DIR", "templates/sigma"), st, audit, sigmawriter.Options{})
 	if err != nil {
@@ -129,8 +194,22 @@ func run(ctx context.Context, cfgPath string) error {
 		}
 		missionPlanner = p
 	}
-	orch := orchestrator.New(orchestrator.Dependencies{Catalog: cat, Store: st, OpenAEV: oaev, Correlator: corr,
-		Analyzer: gaps, Writer: writer, Gate: gate, Audit: audit, Publisher: srv.Broker()},
+	// Detection-coverage frontier: updated on every verdict, read by missions and the UI.
+	// CYCLOPS_COVERAGE_TTL_HOURS: how long a "detected" measurement stays valid (default 720 = 30 days).
+	// CYCLOPS_COVERAGE_RETEST_HOURS: minimum wait before a known gap is measured again (default 24).
+	front := coverage.New(st, cat, coverage.Options{Hosts: cfg.Scope.CanaryHosts,
+		TTL:            envHours("CYCLOPS_COVERAGE_TTL_HOURS"),
+		RetestCooldown: envHours("CYCLOPS_COVERAGE_RETEST_HOURS")})
+	reporter, err := openaevReporter(ctx, oaev)
+	if err != nil {
+		return err
+	}
+	deps := orchestrator.Dependencies{Catalog: cat, Store: st, OpenAEV: oaev, Correlator: corr,
+		Analyzer: gaps, Writer: writer, Gate: gate, Audit: audit, Publisher: srv.Broker(), Coverage: front}
+	if reporter != nil { // a typed-nil *Reporter must never reach the interface
+		deps.Expectations = reporter
+	}
+	orch := orchestrator.New(deps,
 		orchestrator.Options{Scope: cfg.Scope, IngestionGrace: 30 * time.Second})
 
 	// Campaigns left "running" by a crash can never finish: close them out.
@@ -145,7 +224,7 @@ func run(ctx context.Context, cfgPath string) error {
 	} else if n > 0 {
 		log.Printf("cyclops: loaded %d custom inject(s)", n)
 	}
-	missions := agent.New(st, orch, cat, missionPlanner, audit, agent.Options{Scope: cfg.Scope, HostPlatform: oaev.HostPlatform})
+	missions := agent.New(st, orch, cat, missionPlanner, audit, agent.Options{Scope: cfg.Scope, HostPlatform: oaev.HostPlatform, Frontier: front})
 	if n, err := missions.RecoverOrphans(ctx); err != nil {
 		log.Printf("cyclops: recover missions: %v", err)
 	} else if n > 0 {
@@ -153,8 +232,19 @@ func run(ctx context.Context, cfgPath string) error {
 	}
 	log.Printf("cyclops: mission planner: %s", missionPlanner.Name())
 
+	// Retest loop: once a Sigma rule is promoted, the same inject is measured again after a deploy delay.
+	// CYCLOPS_RETEST_ENABLED=false turns it off; CYCLOPS_RETEST_DELAY_HOURS is the promotion -> first retest wait.
+	var retester *retest.Retester
+	if os.Getenv("CYCLOPS_RETEST_ENABLED") != "false" {
+		retester = retest.New(st, orch, cat, audit, retest.Options{
+			DeployDelay:   envHours("CYCLOPS_RETEST_DELAY_HOURS"),
+			StillGapRetry: envHours("CYCLOPS_RETEST_AGAIN_HOURS"),
+			MaxBlast:      strings.ToLower(strings.TrimSpace(os.Getenv("CYCLOPS_RETEST_MAX_BLAST"))),
+		})
+	}
+
 	handlers.Register(srv, handlers.Deps{
-		Missions: st, MissionRunner: missions, CatalogStore: st, Contracts: oaev,
+		Missions: st, MissionRunner: missions, Coverage: front, Retests: st, CatalogStore: st, Contracts: oaev,
 		Orch: orch, Gate: gate, Store: st, Audit: audit,
 		Board: scoreboard.New(cat, st, scoreboard.Options{}), Planner: planner.New(cat, st, audit, planner.Options{}),
 		Catalog: cat, Config: cfg, Stream: srv.Broker(),
@@ -168,12 +258,20 @@ func run(ctx context.Context, cfgPath string) error {
 	jctx, cancelJ := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { defer close(done); runJanitor(jctx, janitorInterval, gate, orch, st) }()
+	retestDone := make(chan struct{})
+	go func() {
+		defer close(retestDone)
+		if retester != nil {
+			retester.Run(jctx, time.Minute)
+		}
+	}()
 
 	log.Printf("cyclops: listening on :%d (canary hosts: %d)", cfg.Server.Port, len(cfg.Scope.CanaryHosts))
 	serveErr := srv.Start(ctx)
 
 	cancelJ()
 	<-done
+	<-retestDone
 	sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := missions.Shutdown(sctx); err != nil && !errors.Is(err, context.Canceled) {
