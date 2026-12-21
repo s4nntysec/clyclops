@@ -3,7 +3,7 @@ import Link from 'next/link'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import type { RetestStatus } from '@/lib/types'
-import { Badge, Button, Card, ErrorBox, Loading, PageHeader, type Tone } from '@/components/ui'
+import { Badge, Button, Card, ErrorBox, Loading, PageHeader, Stat, type Tone } from '@/components/ui'
 import { useT } from '@/components/providers'
 import { useUser } from '@/lib/user'
 
@@ -30,21 +30,20 @@ export default function Retests() {
       <ErrorBox error={start.error} />
       {m && (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-          <Card title="Fixed"><div className="text-2xl font-semibold">{m.fixed}</div></Card>
-          <Card title="Still open"><div className="text-2xl font-semibold">{m.still_gap}</div></Card>
-          <Card title="Mean time to close"><div className="text-2xl font-semibold">{hours(m.mean_seconds_to_close)}</div></Card>
-          <Card title="Regressions"><div className="text-2xl font-semibold">{m.regressions}</div></Card>
+          <Stat label={t('retests.fixed')} value={m.fixed} />
+          <Stat label={t('retests.stillOpen')} value={m.still_gap} />
+          <Stat label={t('retests.meanTime')} value={hours(m.mean_seconds_to_close)} />
+          <Stat label={t('retests.regressions')} value={m.regressions} />
         </div>
       )}
       <Card>
         {items.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No retests yet. A retest is scheduled automatically when a Sigma rule is promoted: the same inject is measured again on the same host after a deploy delay.
-          </p>
+          <p className="text-sm text-muted-foreground">{t('retests.empty')}</p>
         ) : (
+          <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="text-left text-xs uppercase text-muted-foreground">
-              <tr><th className="py-1">Inject</th><th>Host</th><th>Status</th><th>Attempts</th><th>Due / finished</th><th>Note</th><th /></tr>
+              <tr><th className="py-1">{t('col.inject')}</th><th>{t('col.host')}</th><th>{t('col.status')}</th><th>{t('col.attempts')}</th><th>{t('col.dueFinished')}</th><th>{t('col.note')}</th><th /></tr>
             </thead>
             <tbody>
               {items.map((r) => (
@@ -56,22 +55,20 @@ export default function Retests() {
                   <td className="text-xs">{r.status === 'pending' ? when(r.not_before) : when(r.finished_at)}</td>
                   <td className="max-w-xs text-xs text-muted-foreground">
                     {r.note}
-                    {r.campaign_id && <> · <Link className="underline" href={`/campaigns/detail/?id=${r.campaign_id}`}>campaign</Link></>}
+                    {r.campaign_id && <> · <Link className="underline" href={`/campaigns/detail/?id=${r.campaign_id}`}>{t('retests.campaign')}</Link></>}
                   </td>
                   <td>
                     {canAct && r.status === 'pending' && (
-                      <Button variant="ghost" disabled={start.isPending} onClick={() => start.mutate(r.id)}>Retest now</Button>
+                      <Button variant="ghost" disabled={start.isPending} onClick={() => start.mutate(r.id)}>{t('retests.retestNow')}</Button>
                     )}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          </div>
         )}
-        <p className="mt-3 text-xs text-muted-foreground">
-          Retests go through the same scope, approved catalog and approval gate as any campaign. Only a detected verdict from a real execution closes a gap; dry runs and inconclusive results never do.
-          High blast radius is never retested unattended.
-        </p>
+        <p className="mt-3 text-xs text-muted-foreground">{t('retests.help')}</p>
       </Card>
     </div>
   )

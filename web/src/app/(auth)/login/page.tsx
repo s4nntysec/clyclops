@@ -36,7 +36,7 @@ export default function LoginPage() {
             <Eye className="h-6 w-6 text-white" aria-hidden />
           </div>
           <CardTitle className="text-2xl tracking-tight">CyclOps</CardTitle>
-          <CardDescription>Detection validation platform</CardDescription>
+          <CardDescription>{t('auth.tagline')}</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={submit} className="space-y-4">

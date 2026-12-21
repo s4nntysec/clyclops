@@ -1,7 +1,8 @@
 'use client'
 // Thin app-level layer over the shadcn/ui primitives in ./ui/*. Pages import
 // from here so the look can change in one place.
-import { AlertCircle, CheckCircle2, Info, TriangleAlert } from 'lucide-react'
+import { AlertCircle, CheckCircle2, Info, Inbox, TriangleAlert } from 'lucide-react'
+import { useT } from '@/components/providers'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge as ShBadge } from '@/components/ui/badge'
 import { Button as ShButton } from '@/components/ui/button'
@@ -52,14 +53,39 @@ export function Banner({ tone, children }: { tone: 'green' | 'red' | 'yellow' | 
 }
 
 export function ErrorBox({ error }: { error: unknown }) {
-  return error ? <Banner tone="red">{error instanceof Error ? error.message : 'Something went wrong'}</Banner> : null
+  const t = useT()
+  return error ? <Banner tone="red">{error instanceof Error ? error.message : t('common.somethingWrong')}</Banner> : null
 }
 
-export function Loading({ text = 'Loading…' }: { text?: string }) {
+export function Loading({ text }: { text?: string }) {
+  const t = useT()
+  const label = text ?? t('common.loading')
   return (
-    <div className="space-y-2" role="status" aria-label={text}>
-      <Skeleton className="h-6 w-1/3" /><Skeleton className="h-24 w-full" /><span className="sr-only">{text}</span>
+    <div className="space-y-2" role="status" aria-label={label}>
+      <Skeleton className="h-6 w-1/3" /><Skeleton className="h-24 w-full" /><span className="sr-only">{label}</span>
     </div>
+  )
+}
+
+// EmptyState is the shared, centered placeholder for "nothing here yet" views.
+export function EmptyState({ title, hint }: { title: string; hint?: string }) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-2 px-4 py-10 text-center">
+      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-muted text-muted-foreground"><Inbox className="h-5 w-5" aria-hidden /></div>
+      <p className="text-sm font-medium text-foreground/90">{title}</p>
+      {hint && <p className="max-w-sm text-xs text-muted-foreground">{hint}</p>}
+    </div>
+  )
+}
+
+// Stat is a metric tile: a big value with a label and an optional sub-line.
+export function Stat({ label, value, hint, className = '' }: { label: string; value: React.ReactNode; hint?: React.ReactNode; className?: string }) {
+  return (
+    <ShCard className={cn('border-border/70 bg-card/80 p-4 backdrop-blur', className)}>
+      <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</div>
+      <div className="mt-1 text-2xl font-semibold tabular-nums">{value}</div>
+      {hint != null && <div className="mt-1 text-xs text-muted-foreground">{hint}</div>}
+    </ShCard>
   )
 }
 
@@ -76,9 +102,9 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
 
 export function PageHeader({ title, children }: { title: string; children?: React.ReactNode }) {
   return (
-    <div className="mb-5 flex items-center justify-between">
-      <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
-      <div className="flex gap-2">{children}</div>
+    <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+      <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">{title}</h1>
+      {children && <div className="flex flex-wrap items-center gap-2">{children}</div>}
     </div>
   )
 }

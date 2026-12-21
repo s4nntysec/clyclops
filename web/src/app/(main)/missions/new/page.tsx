@@ -7,8 +7,10 @@ import { Label } from '@/components/ui/label'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Banner, Button, Card, ErrorBox, Loading, PageHeader } from '@/components/ui'
+import { useT } from '@/components/providers'
 
 export default function NewMission() {
+  const t = useT()
   const router = useRouter()
   const scope = useQuery({ queryKey: ['scope'], queryFn: api.scope.get, staleTime: 300_000 })
   const [goal, setGoal] = useState('')
@@ -37,36 +39,36 @@ export default function NewMission() {
   if (scope.isLoading) return <Loading />
   return (
     <div className="max-w-xl">
-      <PageHeader title="New mission" />
+      <PageHeader title={t('missions.new')} />
       <Card>
         <form onSubmit={submit} className="space-y-4">
-          <div className="space-y-1"><Label htmlFor="goal">Goal</Label>
+          <div className="space-y-1"><Label htmlFor="goal">{t('missionNew.goal')}</Label>
             <textarea id="goal" className="min-h-20 w-full" maxLength={500} required value={goal} onChange={(e) => setGoal(e.target.value)}
-              placeholder="e.g. Measure our detection of execution and discovery techniques on this host" /></div>
-          <div className="space-y-1"><Label htmlFor="host">Target host (canary only)</Label>
+              placeholder={t('missionNew.goalPlaceholder')} /></div>
+          <div className="space-y-1"><Label htmlFor="host">{t('missionNew.targetHost')}</Label>
             <select id="host" className="w-full" value={host} onChange={(e) => setHost(e.target.value)} required>
-              <option value="">Select…</option>{hosts.map((h) => <option key={h}>{h}</option>)}</select></div>
-          <div className="space-y-1"><Label htmlFor="mode">Mode</Label>
+              <option value="">{t('common.select')}</option>{hosts.map((h) => <option key={h}>{h}</option>)}</select></div>
+          <div className="space-y-1"><Label htmlFor="mode">{t('col.mode')}</Label>
             <select id="mode" className="w-full" value={mode} onChange={(e) => setMode(e.target.value as 'execute' | 'measure')}>
-              <option value="execute">execute — fire injects on the canary host</option>
-              <option value="measure">measure — only check the SIEM, nothing is fired</option></select></div>
+              <option value="execute">{t('missionNew.modeExecute')}</option>
+              <option value="measure">{t('missionNew.modeMeasure')}</option></select></div>
           <div className="flex items-center gap-2"><Checkbox id="dry" checked={dry} onCheckedChange={(v) => setDry(v === true)} />
-            <Label htmlFor="dry">Dry run (nothing is sent to ThreatOps)</Label></div>
-          <fieldset className="space-y-3 rounded-lg border border-border p-3"><legend className="px-1 text-sm text-muted-foreground">Budget (hard limits)</legend>
+            <Label htmlFor="dry">{t('missionNew.dryRun')}</Label></div>
+          <fieldset className="space-y-3 rounded-lg border border-border p-3"><legend className="px-1 text-sm text-muted-foreground">{t('missionNew.budget')}</legend>
             <div className="grid grid-cols-3 gap-3">
-              <div className="space-y-1"><Label htmlFor="steps">Max steps</Label><Input id="steps" type="number" min={1} max={25} value={steps} onChange={(e) => setSteps(+e.target.value)} /></div>
-              <div className="space-y-1"><Label htmlFor="min">Max minutes</Label><Input id="min" type="number" min={1} max={240} value={minutes} onChange={(e) => setMinutes(+e.target.value)} /></div>
-              <div className="space-y-1"><Label htmlFor="rep">Repeats / inject</Label><Input id="rep" type="number" min={1} max={3} value={repeats} onChange={(e) => setRepeats(+e.target.value)} /></div>
+              <div className="space-y-1"><Label htmlFor="steps">{t('missionNew.maxSteps')}</Label><Input id="steps" type="number" min={1} max={25} value={steps} onChange={(e) => setSteps(+e.target.value)} /></div>
+              <div className="space-y-1"><Label htmlFor="min">{t('missionNew.maxMinutes')}</Label><Input id="min" type="number" min={1} max={240} value={minutes} onChange={(e) => setMinutes(+e.target.value)} /></div>
+              <div className="space-y-1"><Label htmlFor="rep">{t('missionNew.repeats')}</Label><Input id="rep" type="number" min={1} max={3} value={repeats} onChange={(e) => setRepeats(+e.target.value)} /></div>
             </div>
-            <div className="space-y-1"><Label htmlFor="blast">Highest blast radius the agent may pick</Label>
+            <div className="space-y-1"><Label htmlFor="blast">{t('missionNew.highestBlast')}</Label>
               <select id="blast" className="w-full" value={blast} onChange={(e) => setBlast(e.target.value as 'low' | 'medium')}>
-                <option value="low">low — runs without further approval</option>
-                <option value="medium">medium — each medium step waits for a reviewer</option></select>
-              <p className="text-xs text-muted-foreground">High blast radius injects are never chosen autonomously.</p></div>
+                <option value="low">{t('missionNew.blastLow')}</option>
+                <option value="medium">{t('missionNew.blastMedium')}</option></select>
+              <p className="text-xs text-muted-foreground">{t('missionNew.blastNote')}</p></div>
           </fieldset>
-          {real && <Banner tone="yellow">The agent will really execute approved simulations on {host || 'the host'} until the goal is covered or the budget ends. You can abort at any time.</Banner>}
+          {real && <Banner tone="yellow">{t('missionNew.willExecute', { host: host || t('common.theHost') })}</Banner>}
           <ErrorBox error={error} />
-          <Button type="submit" disabled={busy || !goal.trim() || !host}>Start mission</Button>
+          <Button type="submit" disabled={busy || !goal.trim() || !host}>{t('missionNew.start')}</Button>
         </form>
       </Card>
     </div>

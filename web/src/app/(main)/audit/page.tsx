@@ -19,18 +19,18 @@ export default function Audit() {
   const canVerify = user?.role === 'reviewer' || user?.role === 'admin'
   return (
     <div className="space-y-3">
-      <PageHeader title={t('nav.audit')}>{canVerify && <Button disabled={verify.isPending} onClick={() => verify.mutate()}>Verify chain</Button>}</PageHeader>
+      <PageHeader title={t('nav.audit')}>{canVerify && <Button disabled={verify.isPending} onClick={() => verify.mutate()}>{t('audit.verify')}</Button>}</PageHeader>
       {verify.data && (verify.data.valid
-        ? <Banner tone="green">Chain valid ({verify.data.entries_checked} entries checked).</Banner>
-        : <Banner tone="red">Chain BROKEN at seq {verify.data.broken_at_seq}. Treat the audit log as tampered and escalate.</Banner>)}
+        ? <Banner tone="green">{t('audit.valid', { n: verify.data.entries_checked })}</Banner>
+        : <Banner tone="red">{t('audit.broken', { seq: verify.data.broken_at_seq ?? '' })}</Banner>)}
       <ErrorBox error={q.error ?? verify.error} />
-      <div className="flex gap-3">
-        <select aria-label="entity type" value={entityType} onChange={(e) => setEntityType(e.target.value)}>
-          <option value="">All entities</option>{['campaign', 'sigma_rule', 'approval', 'plan_item', 'session'].map((s) => <option key={s}>{s}</option>)}</select>
-        <Input aria-label="entity id" placeholder="entity id" value={entityId} onChange={(e) => setEntityId(e.target.value.trim())} className="w-80" />
+      <div className="flex flex-wrap gap-3">
+        <select aria-label={t('col.entity')} value={entityType} onChange={(e) => setEntityType(e.target.value)}>
+          <option value="">{t('common.allEntities')}</option>{['campaign', 'sigma_rule', 'approval', 'plan_item', 'session'].map((s) => <option key={s}>{s}</option>)}</select>
+        <Input aria-label={t('audit.entityId')} placeholder={t('audit.entityId')} value={entityId} onChange={(e) => setEntityId(e.target.value.trim())} className="w-80 max-w-full" />
       </div>
       {q.isLoading ? <Loading /> : (
-        <Table><TableHeader><TableRow><TableHead>#</TableHead><TableHead>When</TableHead><TableHead>Actor</TableHead><TableHead>Action</TableHead><TableHead>Entity</TableHead><TableHead>Detail</TableHead></TableRow></TableHeader>
+        <Table><TableHeader><TableRow><TableHead>#</TableHead><TableHead>{t('col.when')}</TableHead><TableHead>{t('col.actor')}</TableHead><TableHead>{t('col.action')}</TableHead><TableHead>{t('col.entity')}</TableHead><TableHead>{t('col.detail')}</TableHead></TableRow></TableHeader>
           <TableBody>{q.data?.items.map((e) => (
             <TableRow key={e.seq}><TableCell>{e.seq}</TableCell><TableCell>{dt(e.created_at)}</TableCell><TableCell>{e.actor}</TableCell><TableCell>{e.action}</TableCell>
               <TableCell className="font-mono text-xs">{e.entity_type}<div className="text-muted-foreground">{e.entity_id}</div></TableCell>

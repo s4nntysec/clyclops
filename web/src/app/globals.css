@@ -37,9 +37,28 @@
     background-attachment: fixed;
   }
   a { @apply text-accent hover:underline underline-offset-4; }
-  select {
-    @apply h-9 rounded-md border border-input bg-transparent px-3 text-sm shadow-sm transition-colors;
+  select, textarea {
+    @apply rounded-md border border-input bg-transparent px-3 py-1.5 text-sm shadow-sm transition-colors;
     @apply focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring;
   }
+  select { @apply h-9; }
   select option { @apply bg-card text-foreground; }
+
+  /* Visible keyboard focus everywhere, without disturbing mouse users. */
+  :focus-visible { @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-background; }
+  ::selection { background: hsl(var(--primary) / 0.35); }
+
+  /* Thin, theme-matched scrollbars. */
+  * { scrollbar-width: thin; scrollbar-color: hsl(var(--border)) transparent; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { @apply rounded-full; background: hsl(var(--border)); }
+  ::-webkit-scrollbar-thumb:hover { background: hsl(var(--muted-foreground) / 0.5); }
+  ::-webkit-scrollbar-track { background: transparent; }
+}
+
+@layer utilities {
+  /* Respect users who prefer reduced motion. */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+  }
 }

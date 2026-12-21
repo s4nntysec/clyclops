@@ -2,13 +2,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
 import { APIError } from '@/lib/api'
-import { translate, type Lang } from '@/lib/i18n'
+import { translate, type Lang, type Params } from '@/lib/i18n'
 
 const LangCtx = createContext<{ lang: Lang; setLang: (l: Lang) => void }>({ lang: 'en', setLang: () => {} })
 
 export function useT() {
   const { lang } = useContext(LangCtx)
-  return useCallback((key: string) => translate(lang, key), [lang])
+  return useCallback((key: string, params?: Params) => translate(lang, key, params), [lang])
 }
 export const useLang = () => useContext(LangCtx)
 

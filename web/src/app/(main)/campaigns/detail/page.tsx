@@ -19,7 +19,7 @@ function Detail() {
   // Every SSE event invalidates the REST view so persisted data stays the source of truth.
   const live = useSSE(id, () => { qc.invalidateQueries({ queryKey: ['campaign', id] }) })
 
-  if (!id) return <ErrorBox error={new Error('Missing campaign id')} />
+  if (!id) return <ErrorBox error={new Error(t('campDetail.missingId'))} />
   if (q.isLoading) return <Loading />
   if (q.error || !q.data) return <ErrorBox error={q.error} />
   const { campaign: c, verdict, gaps, sigma_rules, approval } = q.data
@@ -33,28 +33,28 @@ function Detail() {
     <div className="space-y-4">
       <PageHeader title={`${c.technique_id} on ${c.target_host}`}><StatusBadge status={status} /><VerdictBadge verdict={v} /></PageHeader>
       <Card><Timeline steps={steps} /></Card>
-      {status === 'planned' && approval?.status === 'pending' && <Banner tone="yellow">Waiting for approval — <Link href="/approvals/">see approvals</Link>.</Banner>}
-      {(approval?.status === 'rejected' || approval?.status === 'expired') && <Banner tone="red">Approval {approval.status}{approval.reason ? `: ${approval.reason}` : ''}. The campaign was not run.</Banner>}
-      {v === 'detected' && <Banner tone="green">Detected{mttd !== null ? ` in ${seconds(mttd)}` : ''}.</Banner>}
-      {(v === 'miss' || v === 'partial') && <Banner tone="red">{v === 'miss' ? 'Not detected.' : 'Partially detected.'} See the gaps and the drafted Sigma rule below.</Banner>}
-      {v === 'inconclusive' && <Banner tone="yellow">Inconclusive: the result cannot be trusted (execution failed, window not closed, or the SIEM result was truncated). It does not count against the detection rate.</Banner>}
+      {status === 'planned' && approval?.status === 'pending' && <Banner tone="yellow">{t('campDetail.waitingApproval')} — <Link href="/approvals/">{t('campDetail.seeApprovals')}</Link>.</Banner>}
+      {(approval?.status === 'rejected' || approval?.status === 'expired') && <Banner tone="red">{t('campDetail.approvalSettled', { status: approval.status, reason: approval.reason ? `: ${approval.reason}` : '' })}</Banner>}
+      {v === 'detected' && <Banner tone="green">{mttd !== null ? t('campDetail.detectedIn', { time: seconds(mttd) }) : t('campDetail.detected')}</Banner>}
+      {(v === 'miss' || v === 'partial') && <Banner tone="red">{v === 'miss' ? t('campDetail.notDetected') : t('campDetail.partiallyDetected')} {t('campDetail.missTail')}</Banner>}
+      {v === 'inconclusive' && <Banner tone="yellow">{t('campDetail.inconclusive')}</Banner>}
       <div className="grid gap-4 md:grid-cols-3">
-        <Card title="Campaign" className="md:col-span-2">
+        <Card title={t('col.campaign')} className="md:col-span-2">
           <dl className="grid grid-cols-2 gap-2 text-sm">
-            {[['Inject', c.inject_id], ['Mode', c.mode], ['Initiated by', c.initiated_by], ['Authorized by', c.authorized_by ?? '—'],
-              ['T0', dt(c.t0)], ['Expected end', dt(c.t_expected_end)], ['Created', dt(c.created_at)], ['MTTD', seconds(mttd)]].map(([k, val]) => (
+            {[[t('col.inject'), c.inject_id], [t('col.mode'), c.mode], [t('campDetail.initiatedBy'), c.initiated_by], [t('campDetail.authorizedBy'), c.authorized_by ?? '—'],
+              ['T0', dt(c.t0)], [t('campDetail.expectedEnd'), dt(c.t_expected_end)], [t('col.created'), dt(c.created_at)], ['MTTD', seconds(mttd)]].map(([k, val]) => (
               <div key={k}><dt className="text-xs text-muted-foreground">{k}</dt><dd>{val}</dd></div>))}
           </dl>
         </Card>
-        <Card title="SIEM result">{verdict ? (
-          <dl className="space-y-1 text-sm"><div><dt className="text-xs text-muted-foreground">Verdict</dt><dd>{t(`verdict.${verdict.verdict}`)}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">Matching events</dt><dd>{verdict.events_found}</dd></div>
-            <div><dt className="text-xs text-muted-foreground">Queried at</dt><dd>{dt(verdict.t_queried)}</dd></div></dl>
-        ) : <p className="text-sm text-muted-foreground">No verdict yet.</p>}</Card>
+        <Card title={t('campDetail.siemResult')}>{verdict ? (
+          <dl className="space-y-1 text-sm"><div><dt className="text-xs text-muted-foreground">{t('col.verdict')}</dt><dd>{t(`verdict.${verdict.verdict}`)}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">{t('campDetail.matchingEvents')}</dt><dd>{verdict.events_found}</dd></div>
+            <div><dt className="text-xs text-muted-foreground">{t('campDetail.queriedAt')}</dt><dd>{dt(verdict.t_queried)}</dd></div></dl>
+        ) : <p className="text-sm text-muted-foreground">{t('campDetail.noVerdict')}</p>}</Card>
       </div>
-      <Card title="Gaps">{gaps.length === 0 ? <p className="text-sm text-muted-foreground">None.</p> : (
+      <Card title={t('nav.gaps')}>{gaps.length === 0 ? <p className="text-sm text-muted-foreground">{t('common.none')}</p> : (
         <ul className="space-y-2 text-sm">{gaps.map((g) => <li key={g.id}><Badge tone="red">{t(`gap.${g.gap_type}`)}</Badge> <span className="text-muted-foreground">{g.description}</span></li>)}</ul>)}</Card>
-      <Card title="Sigma drafts">{sigma_rules.length === 0 ? <p className="text-sm text-muted-foreground">None.</p> : (
+      <Card title={t('campDetail.sigmaDrafts')}>{sigma_rules.length === 0 ? <p className="text-sm text-muted-foreground">{t('common.none')}</p> : (
         <ul className="space-y-2 text-sm">{sigma_rules.map((r) => <li key={r.id}><Link href={`/sigma/detail/?id=${r.id}`}>{r.title}</Link> <Badge>{r.status}</Badge></li>)}</ul>)}</Card>
     </div>
   )

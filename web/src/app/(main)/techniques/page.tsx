@@ -18,12 +18,12 @@ export default function Techniques() {
       <PageHeader title={t('nav.techniques')} />
       <ErrorBox error={cat.error ?? camps.error} />
       <Card>
-        <div className="mb-3 flex gap-3 text-xs text-muted-foreground">
-          {[['bg-success/60', 'Detected'], ['bg-warning/60', 'Partial'], ['bg-destructive/60', 'Miss'], ['bg-muted', 'Not tested']].map(([c, l]) => (
+        <div className="mb-3 flex flex-wrap gap-3 text-xs text-muted-foreground">
+          {[['bg-success/60', t('tech.legendDetected')], ['bg-warning/60', t('tech.legendPartial')], ['bg-destructive/60', t('tech.legendMiss')], ['bg-muted', t('tech.legendUntested')]].map(([c, l]) => (
             <span key={l} className="flex items-center gap-1"><span className={`h-3 w-3 rounded ${c}`} />{l}</span>))}
         </div>
         <AttackMatrix columns={cols} />
-        <p className="mt-3 text-xs text-muted-foreground">Based on each technique’s latest conclusive campaign (of the last 200 completed). Inconclusive runs never colour a cell.</p>
+        <p className="mt-3 text-xs text-muted-foreground">{t('tech.help')}</p>
       </Card>
     </div>
   )
