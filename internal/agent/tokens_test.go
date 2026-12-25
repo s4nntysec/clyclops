@@ -81,16 +81,16 @@ func TestBudgetTokensDefaultAndLimits(t *testing.T) {
 	}
 }
 
-func TestAnthropicReportsTokenUsage(t *testing.T) {
+func TestOpenAICompatibleReportsTokenUsage(t *testing.T) {
 	reply := toolReply(map[string]any{"action": "run", "inject_id": "psh", "rationale": "x"})
-	reply["usage"] = map[string]any{"input_tokens": 1234, "output_tokens": 56}
+	reply["usage"] = map[string]any{"prompt_tokens": 1234, "completion_tokens": 56}
 	a := llmServer(t, 200, reply, nil)
 	d, err := a.Next(context.Background(), State{Candidates: []Candidate{{ID: "psh"}}})
 	if err != nil || d.Tokens.In != 1234 || d.Tokens.Out != 56 {
 		t.Fatalf("%+v %v", d, err)
 	}
 	// no tool call: the answer is an error but the spend is still reported
-	bad := map[string]any{"content": []any{}, "usage": map[string]any{"input_tokens": 700, "output_tokens": 9}}
+	bad := map[string]any{"choices": []any{}, "usage": map[string]any{"prompt_tokens": 700, "completion_tokens": 9}}
 	a2 := llmServer(t, 200, bad, nil)
 	d, err = a2.Next(context.Background(), State{Candidates: []Candidate{{ID: "psh"}}})
 	if err == nil || d.Tokens.In != 700 {
@@ -98,7 +98,7 @@ func TestAnthropicReportsTokenUsage(t *testing.T) {
 	}
 	// negative or missing usage never reduces the count
 	neg := toolReply(map[string]any{"action": "stop", "rationale": "x"})
-	neg["usage"] = map[string]any{"input_tokens": -5}
+	neg["usage"] = map[string]any{"prompt_tokens": -5, "completion_tokens": -1}
 	d, _ = llmServer(t, 200, neg, nil).Next(context.Background(), State{})
 	if d.Tokens.In != 0 || d.Tokens.Out != 0 {
 		t.Errorf("%+v", d.Tokens)

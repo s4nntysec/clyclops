@@ -11,7 +11,7 @@ import (
 // llm_usage count every call (including failover attempts). It never retries
 // a profile in the same round and never logs keys or prompts.
 type LLMPool struct {
-	profiles []*Anthropic
+	profiles []*OpenAICompatible
 }
 
 // NewLLMPool builds a failover pool from profiles in priority order.
@@ -21,7 +21,7 @@ func NewLLMPool(profiles []LLMProfile) (*LLMPool, error) {
 	}
 	p := &LLMPool{}
 	for _, prof := range profiles {
-		a, err := NewAnthropicProfile(prof)
+		a, err := NewOpenAICompatibleProfile(prof)
 		if err != nil {
 			return nil, fmt.Errorf("agent: llm profile %q: %w", prof.Name, err)
 		}
@@ -56,7 +56,7 @@ func (p *LLMPool) Next(ctx context.Context, s State) (Decision, error) {
 	var total Tokens
 	var attempts []UsageAttempt
 	var errs []string
-	var last *Anthropic
+	var last *OpenAICompatible
 	for _, a := range p.profiles {
 		last = a
 		d, err := a.Next(ctx, s)

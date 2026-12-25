@@ -24,7 +24,7 @@ func profileServer(t *testing.T, status int, reply any, calls *atomic.Int32, see
 			calls.Add(1)
 		}
 		if seenKey != nil {
-			seenKey.Store(r.Header.Get("x-api-key"))
+			seenKey.Store(r.Header.Get("Authorization"))
 		}
 		_, _ = io.ReadAll(r.Body)
 		w.WriteHeader(status)
@@ -37,9 +37,9 @@ func profileServer(t *testing.T, status int, reply any, calls *atomic.Int32, see
 func TestLLMPoolFailsOverAndAggregatesUsageAndCost(t *testing.T) {
 	var c1, c2 atomic.Int32
 	var k1, k2 atomic.Value
-	bad := map[string]any{"content": []any{}, "usage": map[string]any{"input_tokens": 10, "output_tokens": 5}}
+	bad := map[string]any{"choices": []any{}, "usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5}}
 	good := toolReply(map[string]any{"action": "run", "inject_id": "psh", "rationale": "ok"})
-	good["usage"] = map[string]any{"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10}
+	good["usage"] = map[string]any{"prompt_tokens": 100, "completion_tokens": 50}
 	u1 := profileServer(t, 200, bad, &c1, &k1)
 	u2 := profileServer(t, 200, good, &c2, &k2)
 
@@ -60,24 +60,24 @@ func TestLLMPoolFailsOverAndAggregatesUsageAndCost(t *testing.T) {
 	if d.Action != ActionRun || d.InjectID != "psh" || d.Profile != "local" || d.Model != "m2" || d.Planner != "llm" {
 		t.Errorf("decision = %+v", d)
 	}
-	if d.Tokens.In != 140 || d.Tokens.Out != 55 { // failed primary 10/5 + good local 130/50
+	if d.Tokens.In != 110 || d.Tokens.Out != 55 { // failed primary 10/5 + good local 100/50
 		t.Errorf("tokens = %+v", d.Tokens)
 	}
-	wantCost := (10*10 + 5*20 + 130*3 + 50*15) / 1e6
+	wantCost := (10*10 + 5*20 + 100*3 + 50*15) / 1e6
 	if math.Abs(d.Tokens.CostUSD-wantCost) > 1e-12 {
 		t.Errorf("cost = %.9f, want %.9f", d.Tokens.CostUSD, wantCost)
 	}
 	if len(d.Attempts) != 2 || d.Attempts[0].OK || d.Attempts[0].Profile != "primary" || !d.Attempts[1].OK || d.Attempts[1].Profile != "local" {
 		t.Errorf("attempts = %+v", d.Attempts)
 	}
-	if c1.Load() != 1 || c2.Load() != 1 || k1.Load() != "key-one" || k2.Load() != "key-two" {
+	if c1.Load() != 1 || c2.Load() != 1 || k1.Load() != "Bearer key-one" || k2.Load() != "Bearer key-two" {
 		t.Errorf("calls/keys = %d %d %v %v", c1.Load(), c2.Load(), k1.Load(), k2.Load())
 	}
 }
 
 func TestLLMPoolAllFailReturnsSpendAndNeverLeaksKeys(t *testing.T) {
 	var c1, c2 atomic.Int32
-	bad1 := map[string]any{"content": []any{}, "usage": map[string]any{"input_tokens": 11, "output_tokens": 2}}
+	bad1 := map[string]any{"choices": []any{}, "usage": map[string]any{"prompt_tokens": 11, "completion_tokens": 2}}
 	bad2 := map[string]any{"error": "down"}
 	u1 := profileServer(t, 200, bad1, &c1, nil)
 	u2 := profileServer(t, 500, bad2, &c2, nil)
@@ -108,7 +108,7 @@ func TestLLMPoolDoesNotFailOverAfterContextCancel(t *testing.T) {
 		c1.Add(1)
 		cancel() // the caller aborts while the first profile is answering
 		w.WriteHeader(200)
-		_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{}, "usage": map[string]any{"input_tokens": 5, "output_tokens": 1}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{}, "usage": map[string]any{"prompt_tokens": 5, "completion_tokens": 1}})
 	}))
 	defer srv1.Close()
 	u2 := profileServer(t, 200, toolReply(map[string]any{"action": "stop", "rationale": "x"}), &c2, nil)
