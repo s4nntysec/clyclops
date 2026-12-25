@@ -26,6 +26,8 @@ type fakeStore struct {
 	gaps      map[uuid.UUID][]storage.Gap
 	intents   []*storage.Intent
 	intentErr error // injected failure for InsertIntent
+	usage     []storage.LLMUsage
+	lessons   []*storage.Lesson
 
 	// insertMissionHook, if set, runs at the start of InsertMission. A test uses
 	// it to park Start inside the insert while it still holds m.mu.
@@ -144,15 +146,38 @@ type fakeRunner struct {
 	aborted   []uuid.UUID
 	submitErr error
 	gapFor    map[string]string
+	// entered/release synchronise concurrent-submit tests: Submit signals
+	// entered, then waits for release (or ctx) before completing the campaign.
+	entered chan struct{}
+	release chan struct{}
 }
 
-func (r *fakeRunner) Submit(_ context.Context, req orchestrator.SubmitRequest) (*orchestrator.SubmitResult, error) {
+func (r *fakeRunner) Submit(ctx context.Context, req orchestrator.SubmitRequest) (*orchestrator.SubmitResult, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.submits = append(r.submits, req)
 	if r.submitErr != nil {
-		return nil, r.submitErr
+		err := r.submitErr
+		r.mu.Unlock()
+		return nil, err
 	}
+	entered, release := r.entered, r.release
+	r.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	c := &storage.Campaign{ID: uuid.New(), InjectID: req.InjectID, TargetHost: req.TargetHost, Status: "planned", Mode: req.Mode}
 	if v, ok := r.verdicts[req.InjectID]; !ok || v != "" {
 		if !ok {
@@ -193,9 +218,11 @@ type scripted struct {
 	err       error
 	calls     int
 	seen      []State
+	usesLLM   bool
 }
 
-func (s *scripted) Name() string { return "scripted" }
+func (s *scripted) Name() string  { return "scripted" }
+func (s *scripted) UsesLLM() bool { return s.usesLLM }
 func (s *scripted) Next(_ context.Context, st State) (Decision, error) {
 	s.calls++
 	s.seen = append(s.seen, st)
@@ -639,6 +666,12 @@ func (f *fakeStore) InsertIntent(_ context.Context, i *storage.Intent) error {
 		}
 	}
 	i.ID, i.Status = uuid.New(), "queued"
+	if i.Priority == 0 {
+		i.Priority = 5
+	}
+	if i.CreatedAt.IsZero() {
+		i.CreatedAt = time.Now()
+	}
 	cp := *i
 	f.intents = append(f.intents, &cp)
 	return nil
@@ -654,6 +687,85 @@ func (f *fakeStore) ClaimIntent(_ context.Context, mid uuid.UUID, worker string)
 		}
 	}
 	return nil, storage.ErrNotFound
+}
+func (f *fakeStore) ClaimNextIntent(_ context.Context, missionIDs []uuid.UUID, worker string) (*storage.Intent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	allowed := map[uuid.UUID]bool{}
+	for _, id := range missionIDs {
+		allowed[id] = true
+	}
+	var best *storage.Intent
+	for _, x := range f.intents {
+		if x.Status != "queued" || !allowed[x.MissionID] {
+			continue
+		}
+		if best == nil || x.Priority > best.Priority ||
+			(x.Priority == best.Priority && (x.CreatedAt.Before(best.CreatedAt) ||
+				(x.CreatedAt.Equal(best.CreatedAt) && x.Seq < best.Seq))) {
+			best = x
+		}
+	}
+	if best == nil {
+		return nil, storage.ErrNotFound
+	}
+	best.Status, best.ClaimedBy = "claimed", &worker
+	cp := *best
+	return &cp, nil
+}
+func (f *fakeStore) RecordLLMUsage(_ context.Context, u *storage.LLMUsage) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u.ID = uuid.New()
+	u.CreatedAt = time.Now()
+	f.usage = append(f.usage, *u)
+	return nil
+}
+func (f *fakeStore) SumLLMUsageSince(_ context.Context, since time.Time) (storage.LLMUsageSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var s storage.LLMUsageSummary
+	for _, u := range f.usage {
+		if u.CreatedAt.Before(since) {
+			continue
+		}
+		s.Calls++
+		s.TokensIn += u.TokensIn
+		s.TokensOut += u.TokensOut
+		s.CostUSD += u.CostUSD
+	}
+	return s, nil
+}
+func (f *fakeStore) UpsertLesson(_ context.Context, l *storage.Lesson) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, x := range f.lessons {
+		if x.Host == l.Host && x.TechniqueID == l.TechniqueID && x.InjectID == l.InjectID && x.Kind == l.Kind {
+			x.Observations++
+			x.Text, x.Confidence, x.Evidence, x.SourceID = l.Text, l.Confidence, l.Evidence, l.SourceID
+			*l = *x
+			return nil
+		}
+	}
+	l.ID, l.Observations, l.CreatedAt, l.UpdatedAt = uuid.New(), 1, time.Now(), time.Now()
+	cp := *l
+	f.lessons = append(f.lessons, &cp)
+	return nil
+}
+func (f *fakeStore) ListLessons(_ context.Context, host string, limit int) ([]storage.Lesson, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []storage.Lesson
+	for _, l := range f.lessons {
+		if host != "" && !strings.EqualFold(l.Host, host) {
+			continue
+		}
+		out = append(out, *l)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 func (f *fakeStore) AttachIntentCampaign(_ context.Context, id, cid uuid.UUID) error {
 	f.mu.Lock()

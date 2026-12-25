@@ -54,6 +54,17 @@ func (f *fakeUsers) InsertUser(_ context.Context, u *storage.User) error {
 	f.users[u.Username] = &cp
 	return nil
 }
+func (f *fakeUsers) UpdateUserPasswordHash(_ context.Context, id uuid.UUID, hash string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, u := range f.users {
+		if u.ID == id {
+			u.PasswordHash = hash
+			return nil
+		}
+	}
+	return storage.ErrNotFound
+}
 func (f *fakeUsers) CountUsers(context.Context) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -61,11 +72,18 @@ func (f *fakeUsers) CountUsers(context.Context) (int, error) {
 }
 
 type env struct {
-	s     *Server
-	users *fakeUsers
-	h     http.Handler
-	clock *time.Time
-	audit []string
+	s       *Server
+	users   *fakeUsers
+	h       http.Handler
+	clock   *time.Time
+	auditMu sync.Mutex
+	audit   []string
+}
+
+func (e *env) auditLog() []string {
+	e.auditMu.Lock()
+	defer e.auditMu.Unlock()
+	return append([]string(nil), e.audit...)
 }
 
 func hashed(t *testing.T, pw string) string {
@@ -88,7 +106,11 @@ func newEnv(t *testing.T, ui fstest.MapFS) *env {
 	cfg := &config.Config{Server: config.ServerConfig{Port: 0, JWTSecret: testSecret, SessionTTLHours: 1},
 		Auth: config.AuthConfig{InitialAdminUser: "root", InitialAdminPassword: "a-long-bootstrap-pw"}}
 	opt := Options{BcryptCost: bcrypt.MinCost, Config: cfg, Users: e.users, Now: func() time.Time { return *e.clock },
-		Audit: func(_ context.Context, a, actor string) { e.audit = append(e.audit, a+":"+actor) }}
+		Audit: func(_ context.Context, a, actor string) {
+			e.auditMu.Lock()
+			e.audit = append(e.audit, a+":"+actor)
+			e.auditMu.Unlock()
+		}}
 	if ui != nil {
 		opt.UI = ui
 	}
@@ -749,11 +771,18 @@ func TestServeAndGracefulShutdown(t *testing.T) {
 }
 
 func TestStartFailsWhenPortTaken(t *testing.T) {
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	// Bind the same wildcard address Start uses so the conflict is detected on
+	// every OS (on macOS a 127.0.0.1 listener does not always block ":port").
+	ln, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer ln.Close()
 	e := newEnv(t, nil)
 	e.s.cfg.Server.Port = ln.Addr().(*net.TCPAddr).Port
-	if err := e.s.Start(context.Background()); err == nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := e.s.Start(ctx); err == nil {
 		t.Error("Start on a busy port must fail")
 	}
 }
@@ -770,5 +799,109 @@ func TestPrincipalHelpers(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
 	if rec.Code != 401 {
 		t.Errorf("no principal => %d", rec.Code)
+	}
+}
+
+func TestPreviousJWTSecretAcceptsOnlyValidExistingTokens(t *testing.T) {
+	e := newEnv(t, nil)
+	oldSecret := "previous-jwt-secret-0123456789abcdef"
+	e.s.secretPrev = []byte(oldSecret)
+	uid := uuid.NewString()
+	claims := Claims{Username: "op", Role: RoleOperator, RegisteredClaims: jwt.RegisteredClaims{
+		Issuer: issuer, Subject: uid, ID: "rotating-session",
+		ExpiresAt: jwt.NewNumericDate(e.clock.Add(time.Hour)),
+	}}
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(oldSecret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stillLive, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(oldSecret))
+	if rec := e.do("GET", "/api/v1/ping", "", bearer(tok)); rec.Code != 200 {
+		t.Errorf("previous-secret token rejected: %d %s", rec.Code, rec.Body)
+	}
+	// A new login is signed with the current secret, not the previous one.
+	fresh, _ := e.login(t, "op")
+	parsed, err := jwt.Parse(fresh, func(*jwt.Token) (any, error) { return []byte(testSecret), nil },
+		jwt.WithTimeFunc(func() time.Time { return *e.clock }))
+	if err != nil || !parsed.Valid {
+		t.Errorf("fresh token not signed with current secret: %v", err)
+	}
+	// Revocation still applies to previous-secret tokens.
+	if rec := e.do("POST", "/api/v1/auth/logout", "", bearer(tok)); rec.Code != 204 {
+		t.Fatalf("logout previous-secret token: %d", rec.Code)
+	}
+	if rec := e.do("GET", "/api/v1/ping", "", bearer(tok)); rec.Code != 401 {
+		t.Errorf("revoked previous-secret token accepted: %d", rec.Code)
+	}
+	// Once the previous secret is removed, old tokens stop validating.
+	e.s.secretPrev = nil
+	if rec := e.do("GET", "/api/v1/ping", "", bearer(stillLive)); rec.Code != 401 {
+		t.Errorf("previous-secret token accepted after secret removed: %d", rec.Code)
+	}
+	// New refuses a too-short previous secret.
+	_, err = New(Options{Config: &config.Config{
+		Server:  config.ServerConfig{JWTSecret: testSecret, JWTSecretPrevious: "short", SessionTTLHours: 1},
+		Secrets: config.SecretBackendEnv,
+	}, Users: e.users, BcryptCost: bcrypt.MinCost})
+	if err == nil {
+		t.Error("short previous JWT secret accepted")
+	}
+}
+
+func TestPasswordChangeRotatesCredentialAndRevokesSession(t *testing.T) {
+	e := newEnv(t, nil)
+	tok, rec := e.login(t, "op")
+	if len(rec.Result().Cookies()) == 0 {
+		t.Fatal("login did not set cookie")
+	}
+	call := func(body string) *httptest.ResponseRecorder {
+		return e.do("POST", "/api/v1/auth/password", body, bearer(tok))
+	}
+	if rec := e.do("POST", "/api/v1/auth/password", `{"current_password":"correct-horse-op","new_password":"brand-new-long-pw"}`, nil); rec.Code != 401 {
+		t.Errorf("unauthenticated change => %d", rec.Code)
+	}
+	if rec := call(`{"current_password":"wrong-password","new_password":"brand-new-long-pw"}`); rec.Code != 401 {
+		t.Errorf("wrong current => %d", rec.Code)
+	}
+	if rec := call(`{"current_password":"correct-horse-op","new_password":"short"}`); rec.Code != 400 {
+		t.Errorf("short new password => %d", rec.Code)
+	}
+	if rec := call(`{"current_password":"correct-horse-op","new_password":"correct-horse-op"}`); rec.Code != 400 {
+		t.Errorf("reused password => %d", rec.Code)
+	}
+	if rec := call(`{"current_password":"correct-horse-op"}`); rec.Code != 400 {
+		t.Errorf("missing new password => %d", rec.Code)
+	}
+	// Failed attempts must not have changed the hash.
+	if rec := e.do("POST", "/api/v1/auth/login", `{"username":"op","password":"correct-horse-op"}`, nil); rec.Code != 200 {
+		t.Fatalf("old password stopped working before change: %d", rec.Code)
+	}
+	rec = call(`{"current_password":"correct-horse-op","new_password":"brand-new-long-pw"}`)
+	if rec.Code != 204 {
+		t.Fatalf("password change => %d %s", rec.Code, rec.Body)
+	}
+	if ck := rec.Result().Cookies()[0]; ck.MaxAge >= 0 || ck.Value != "" {
+		t.Errorf("cookie not cleared: %+v", ck)
+	}
+	if rec := e.do("GET", "/api/v1/ping", "", bearer(tok)); rec.Code != 401 {
+		t.Errorf("old session still valid after password change: %d", rec.Code)
+	}
+	if rec := e.do("POST", "/api/v1/auth/login", `{"username":"op","password":"correct-horse-op"}`, nil); rec.Code != 401 {
+		t.Errorf("old password still accepted: %d", rec.Code)
+	}
+	if rec := e.do("POST", "/api/v1/auth/login", `{"username":"op","password":"brand-new-long-pw"}`, nil); rec.Code != 200 {
+		t.Errorf("new password rejected: %d", rec.Code)
+	}
+	var changed, failed bool
+	for _, a := range e.auditLog() {
+		if a == "password_changed:op" {
+			changed = true
+		}
+		if a == "password_change_failed:op" {
+			failed = true
+		}
+	}
+	if !changed || !failed {
+		t.Errorf("audit = %v", e.auditLog())
 	}
 }

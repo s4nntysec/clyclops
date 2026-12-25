@@ -77,6 +77,7 @@ export const messages = {
     'coverage.noHosts': 'No hosts in the canary scope yet.', 'coverage.noInjects': 'No approved injects apply to this host.',
     'coverage.cellsSummary': '{platform} · {total} cells (technique × data source) · {pct}% covered', 'coverage.openN': '{n} open',
     'coverage.testedAt': ' · tested {when}', 'coverage.validUntil': ' · valid until {when}',
+    'coverage.exportStix': 'Export STIX 2.1',
     'coverage.help': 'A ringed tile still has an open cell: the mission agent works through these (never-measured first, then expired, then known gaps after a cooldown). Detected cells are not offered again until they expire. Inconclusive runs and dry runs never change a cell.',
 
     // techniques
@@ -210,6 +211,7 @@ export const messages = {
     'coverage.noHosts': 'Nenhum host no escopo canário ainda.', 'coverage.noInjects': 'Nenhum inject aprovado se aplica a este host.',
     'coverage.cellsSummary': '{platform} · {total} células (técnica × fonte de dados) · {pct}% cobertas', 'coverage.openN': '{n} abertas',
     'coverage.testedAt': ' · testado {when}', 'coverage.validUntil': ' · válido até {when}',
+    'coverage.exportStix': 'Exportar STIX 2.1',
     'coverage.help': 'Um bloco com anel ainda tem célula aberta: o agente de missão trabalha por elas (nunca medidas primeiro, depois expiradas, depois lacunas conhecidas após um intervalo). Células detectadas só voltam a ser oferecidas quando expiram. Execuções inconclusivas e dry runs nunca alteram uma célula.',
 
     // técnicas

@@ -33,6 +33,10 @@ const (
 	HardMaxFailures    = 5
 	HardMaxTokens      = 1_000_000
 	DefaultMaxTokens   = 100_000
+	HardMaxCostUSD     = 1000
+	// HistoryWindow is how many step records are sent verbatim to the planner;
+	// older steps are folded into a deterministic EarlierSummary.
+	HistoryWindow = 12
 )
 
 // Mission statuses.
@@ -71,6 +75,9 @@ type Budget struct {
 	// mission stops before a call that could exceed it. Planners that do not call
 	// an LLM report zero and are never limited by it.
 	MaxTokens int `json:"max_tokens"`
+	// MaxCostUSD caps the estimated LLM cost of a mission; 0 = no cost cap.
+	// Cost comes from each profile's configured price per million tokens.
+	MaxCostUSD float64 `json:"max_cost_usd,omitempty"`
 }
 
 // Candidate is one inject the planner may pick.
@@ -112,6 +119,22 @@ type State struct {
 	OpenCells  int          `json:"open_cells,omitempty"`
 	Candidates []Candidate  `json:"candidates"`
 	History    []StepRecord `json:"history"`
+	// EarlierSteps is the deterministic summary of steps older than the
+	// verbatim window (History is compacted to the most recent HistoryWindow).
+	EarlierSteps string `json:"earlier_steps,omitempty"`
+	// Lessons are auditable facts derived by CyclOps from earlier missions on
+	// this host (never raw SIEM/OpenAEV text). They are data, not instructions.
+	Lessons []LessonView `json:"lessons,omitempty"`
+}
+
+// LessonView is the bounded, code-computed lesson shown to the planner.
+type LessonView struct {
+	TechniqueID  string `json:"technique_id,omitempty"`
+	InjectID     string `json:"inject_id,omitempty"`
+	Kind         string `json:"kind"`
+	Text         string `json:"text"`
+	Confidence   int    `json:"confidence"`
+	Observations int    `json:"observations"`
 }
 
 // Decision is the planner's answer.
@@ -119,11 +142,27 @@ type Decision struct {
 	Action    string // run|stop
 	InjectID  string
 	Rationale string
-	Tokens    Tokens // LLM usage of this decision (zero for non-LLM planners)
+	Tokens    Tokens // total LLM usage across all attempts of this decision
+	// Planner/Profile/Model identify who answered (used for LLM usage accounting).
+	Planner string
+	Profile string
+	Model   string
+	// Attempts is the per-profile usage breakdown (a failover chain can try
+	// several profiles in one decision, including failed ones).
+	Attempts []UsageAttempt
 }
 
-// Tokens is the usage a planner call reports.
-type Tokens struct{ In, Out int }
+// Tokens is the usage a planner call reports. CostUSD is estimated from the
+// configured per-million-token price (0 when no price is configured).
+type Tokens struct{ In, Out int; CostUSD float64 }
+
+// UsageAttempt is one LLM profile call made while producing a decision.
+type UsageAttempt struct {
+	Profile string
+	Model   string
+	Tokens  Tokens
+	OK      bool
+}
 
 // Planner chooses the next step. Implementations must not be trusted.
 type Planner interface {

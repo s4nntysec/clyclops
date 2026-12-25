@@ -1,4 +1,4 @@
-.PHONY: build build-web test test-go test-web lint-go dev-web docker-build docker-up
+.PHONY: build build-web test test-go test-web test-load lint-go dev-web sbom docker-build docker-up
 
 build-web:
 	cd web && npm ci && npm run build && touch out/.gitkeep   # keeps the Go embed directory non-empty
@@ -16,6 +16,16 @@ test-web:
 	cd web && npm run typecheck && npm run test:reducers && npm run test:i18n
 
 test: test-go test-web
+
+# Load smoke test: concurrent authenticated requests against the real server handler.
+test-load:
+	go test ./internal/server -run TestHTTPLoad -count=1 -v
+
+# Software bill of materials (CycloneDX 1.5) for the Go module graph.
+sbom:
+	mkdir -p bin
+	go run ./cmd/sbom > bin/sbom.cdx.json
+	@echo "wrote bin/sbom.cdx.json"
 
 lint-go:
 	go vet ./...

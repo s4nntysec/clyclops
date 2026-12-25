@@ -474,6 +474,18 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, 
 	return &u, nil
 }
 
+// UpdateUserPasswordHash replaces a user's bcrypt hash (credential rotation).
+func (s *Store) UpdateUserPasswordHash(ctx context.Context, id uuid.UUID, passwordHash string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE users SET password_hash=$2 WHERE id=$1`, id, passwordHash)
+	if err != nil {
+		return mapErr("storage.UpdateUserPasswordHash", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("storage.UpdateUserPasswordHash: %w", ErrNotFound)
+	}
+	return nil
+}
+
 // CountUsers returns the number of users (0 means first run).
 func (s *Store) CountUsers(ctx context.Context) (int, error) {
 	var n int

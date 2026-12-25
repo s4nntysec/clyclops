@@ -24,7 +24,14 @@ export default function Coverage() {
   if (q.isLoading) return <Loading />
   return (
     <div className="space-y-4">
-      <PageHeader title={t('nav.coverage')} />
+      <PageHeader title={t('nav.coverage')}>
+        {host && (
+          <a className="text-sm underline text-muted-foreground hover:text-foreground"
+            href={`/api/v1/coverage/export?host=${encodeURIComponent(host.host)}`} download>
+            {t('coverage.exportStix')}
+          </a>
+        )}
+      </PageHeader>
       <ErrorBox error={q.error} />
       {hosts.length === 0 && !q.error && <EmptyState title={t('coverage.noHosts')} />}
       {hosts.length > 0 && (

@@ -111,24 +111,35 @@ func (s *Server) issueJWT(userID uuid.UUID, username, role string) (string, time
 }
 
 // validateJWT verifies signature, algorithm, issuer, expiry and revocation.
+// During secret rotation a token signed with the previous secret is still
+// accepted until it expires; new tokens always use the current secret.
 func (s *Server) validateJWT(tokenStr string) (*Claims, error) {
-	var c Claims
-	_, err := jwt.ParseWithClaims(tokenStr, &c, func(*jwt.Token) (any, error) { return s.secret, nil },
-		jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer(issuer), jwt.WithExpirationRequired(),
-		jwt.WithTimeFunc(s.now), jwt.WithLeeway(5*time.Second))
-	if err != nil {
-		return nil, fmt.Errorf("server.validateJWT: %w", err)
+	secrets := [][]byte{s.secret}
+	if len(s.secretPrev) > 0 {
+		secrets = append(secrets, s.secretPrev)
 	}
-	if !validRoles[c.Role] || c.ID == "" {
-		return nil, errors.New("server.validateJWT: malformed claims")
+	var lastErr error
+	for _, sec := range secrets {
+		var c Claims
+		_, err := jwt.ParseWithClaims(tokenStr, &c, func(*jwt.Token) (any, error) { return sec, nil },
+			jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer(issuer), jwt.WithExpirationRequired(),
+			jwt.WithTimeFunc(s.now), jwt.WithLeeway(5*time.Second))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if !validRoles[c.Role] || c.ID == "" {
+			return nil, errors.New("server.validateJWT: malformed claims")
+		}
+		if _, err := uuid.Parse(c.Subject); err != nil {
+			return nil, errors.New("server.validateJWT: malformed subject")
+		}
+		if s.revoked.isRevoked(c.ID, s.now()) {
+			return nil, errors.New("server.validateJWT: token revoked")
+		}
+		return &c, nil
 	}
-	if _, err := uuid.Parse(c.Subject); err != nil {
-		return nil, errors.New("server.validateJWT: malformed subject")
-	}
-	if s.revoked.isRevoked(c.ID, s.now()) {
-		return nil, errors.New("server.validateJWT: token revoked")
-	}
-	return &c, nil
+	return nil, fmt.Errorf("server.validateJWT: %w", lastErr)
 }
 
 // AuthMiddleware requires a valid session (Bearer token or cookie) and stores
@@ -371,6 +382,72 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFrom(r.Context())
 	WriteJSON(w, http.StatusOK, UserView{ID: p.UserID, Username: p.Username, Role: p.Role})
+}
+
+type passwordChangeRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+// handlePasswordChange rotates the authenticated user's password. It requires
+// the current password, enforces the same length policy as bootstrap, audits
+// the change, revokes the current session token and clears the cookie so the
+// caller logs in again with the new credential. Other sessions expire naturally
+// (or immediately when the JWT signing secret is rotated).
+func (s *Server) handlePasswordChange(w http.ResponseWriter, r *http.Request) {
+	p, ok := PrincipalFrom(r.Context())
+	if !ok {
+		WriteError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	var req passwordChangeRequest
+	if !DecodeJSON(w, r, &req) {
+		return
+	}
+	if req.CurrentPassword == "" || len(req.CurrentPassword) > 72 || req.NewPassword == "" || len(req.NewPassword) > 72 {
+		WriteError(w, http.StatusBadRequest, "current and new password are required (max 72 bytes)")
+		return
+	}
+	if len(req.NewPassword) < 12 {
+		WriteError(w, http.StatusBadRequest, "new password must be at least 12 characters")
+		return
+	}
+	if req.NewPassword == req.CurrentPassword {
+		WriteError(w, http.StatusBadRequest, "new password must differ from the current password")
+		return
+	}
+	now := s.now()
+	ukey, ikey := "u:"+strings.ToLower(p.Username), "i:"+clientIP(r)
+	if blocked, wait := s.throttle.blocked(now, ukey, ikey); blocked {
+		w.Header().Set("Retry-After", fmt.Sprint(int(wait.Seconds())+1))
+		WriteError(w, http.StatusTooManyRequests, "too many failed attempts, try again later")
+		return
+	}
+	u, err := s.users.GetUserByUsername(r.Context(), p.Username)
+	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.CurrentPassword)) != nil {
+		s.throttle.record(now, ukey, ikey)
+		s.audit(r.Context(), "password_change_failed", p.Username)
+		WriteError(w, http.StatusUnauthorized, "invalid current password")
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), s.cost)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "could not update password")
+		return
+	}
+	if err := s.users.UpdateUserPasswordHash(r.Context(), u.ID, string(hash)); err != nil {
+		WriteError(w, http.StatusInternalServerError, "could not update password")
+		return
+	}
+	s.throttle.reset(ukey)
+	if c, ok := r.Context().Value(claimsKey).(*Claims); ok && c.ExpiresAt != nil {
+		s.revoked.revoke(c.ID, c.ExpiresAt.Time, s.now())
+	}
+	ck := s.cookie("", time.Unix(0, 0))
+	ck.MaxAge = -1
+	http.SetCookie(w, ck)
+	s.audit(r.Context(), "password_changed", p.Username)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) cookie(value string, exp time.Time) *http.Cookie {

@@ -101,7 +101,10 @@ type Deps struct {
 	Coverage CoverageReader
 	// Retests (optional): the gap retest loop API.
 	Retests RetestStore
-	Config  *config.Config
+	// LLMUsage and Lessons (optional) expose planner spend and learned facts.
+	LLMUsage LLMUsageReader
+	Lessons  LessonReader
+	Config   *config.Config
 	// Stream serves the SSE feed of a campaign ({id} URL param); pass the server's Broker.
 	Stream http.Handler
 	// Health maps a dependency name (database, openaev, siem) to its probe.
@@ -124,6 +127,12 @@ func Register(s *server.Server, d Deps) {
 	}
 	if d.Retests != nil {
 		s.MountAPI("/retests", a.retestsRouter())
+	}
+	if d.LLMUsage != nil {
+		s.MountAPI("/llm", a.llmRouter(d.LLMUsage))
+	}
+	if d.Lessons != nil {
+		s.MountAPI("/lessons", a.lessonsRouter(d.Lessons))
 	}
 	s.MountAPI("/report", a.reportRouter())
 	s.MountAPI("/approvals", a.approvalsRouter())

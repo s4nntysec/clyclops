@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -45,6 +46,35 @@ func (s *Store) ClaimIntent(ctx context.Context, missionID uuid.UUID, worker str
 		RETURNING `+intentCols, missionID, worker))
 	if err != nil {
 		return nil, mapErr("storage.ClaimIntent", err)
+	}
+	return i, nil
+}
+
+// ClaimNextIntent atomically takes the best queued intent among the given
+// active missions (highest priority, oldest first) and marks it claimed by
+// worker. Scoping to active missions keeps orphaned intents of dead processes
+// (or other instances) out of this worker pool: they are closed by
+// RecoverOrphans, never re-run. Concurrent claimers never receive the same row
+// (FOR UPDATE SKIP LOCKED). ErrNotFound when the queue is empty.
+func (s *Store) ClaimNextIntent(ctx context.Context, missionIDs []uuid.UUID, worker string) (*Intent, error) {
+	if len(missionIDs) == 0 {
+		return nil, fmt.Errorf("storage.ClaimNextIntent: %w", ErrNotFound)
+	}
+	args := make([]any, 0, len(missionIDs)+1)
+	args = append(args, worker)
+	ph := make([]string, len(missionIDs))
+	for i, id := range missionIDs {
+		args = append(args, id)
+		ph[i] = fmt.Sprintf("$%d", i+2)
+	}
+	i, err := scanIntent(s.pool.QueryRow(ctx, `
+		UPDATE mission_intents SET status='claimed', claimed_by=$1, claimed_at=now()
+		WHERE id = (SELECT id FROM mission_intents WHERE status='queued'
+		            AND mission_id IN (`+strings.Join(ph, ",")+`)
+		            ORDER BY priority DESC, created_at, seq LIMIT 1 FOR UPDATE SKIP LOCKED)
+		RETURNING `+intentCols, args...))
+	if err != nil {
+		return nil, mapErr("storage.ClaimNextIntent", err)
 	}
 	return i, nil
 }

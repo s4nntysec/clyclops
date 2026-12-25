@@ -16,8 +16,12 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/viper"
@@ -59,9 +63,12 @@ type Config struct {
 
 // ServerConfig controls the HTTP server and session handling.
 type ServerConfig struct {
-	Port            int
-	JWTSecret       string // secret — never logged
-	SessionTTLHours int
+	Port      int
+	JWTSecret string // secret — never logged
+	// JWTSecretPrevious is the retired signing secret kept only to validate
+	// sessions issued before a rotation. New tokens always use JWTSecret.
+	JWTSecretPrevious string // secret — never logged
+	SessionTTLHours   int
 }
 
 // AuthConfig holds first-run bootstrap credentials for the initial admin user.
@@ -87,12 +94,29 @@ type OpenAEVConfig struct {
 	MaxRetries     int
 }
 
-// LLMConfig configures the autonomous-mission planner. With no APIKey the
-// deterministic heuristic planner is used instead (no network, no LLM).
+// LLMProfile is one provider in the planner failover chain. Prices are
+// optional and configurable per profile; 0 means calls are counted in tokens
+// only (CostUSD stays 0 and no cost cap is enforced).
+type LLMProfile struct {
+	Name                    string  `json:"name" mapstructure:"name"`
+	BaseURL                 string  `json:"base_url" mapstructure:"base_url"`
+	APIKey                  string  `json:"api_key" mapstructure:"api_key"`           // secret — never logged
+	APIKeyFile              string  `json:"api_key_file" mapstructure:"api_key_file"` // path to a secret file
+	Model                   string  `json:"model" mapstructure:"model"`
+	TimeoutSeconds          int     `json:"timeout_seconds" mapstructure:"timeout_seconds"`
+	InputCostPerMillionUSD  float64 `json:"input_cost_per_million_usd" mapstructure:"input_cost_per_million_usd"`
+	OutputCostPerMillionUSD float64 `json:"output_cost_per_million_usd" mapstructure:"output_cost_per_million_usd"`
+}
+
+// LLMConfig configures the autonomous-mission planner. With no profiles and
+// no APIKey the deterministic heuristic planner is used instead (no network,
+// no LLM). Profiles are tried in order; the first success wins.
 type LLMConfig struct {
-	APIKey  string // secret — never logged
-	Model   string
-	BaseURL string
+	APIKey          string // legacy single-profile secret — never logged
+	Model           string
+	BaseURL         string
+	Profiles        []LLMProfile
+	DailyTokenQuota int // in+out tokens per UTC day across all missions; 0 disables
 }
 
 // SIEMConfig holds connectivity settings for the FortiSIEM REST API used to
@@ -168,12 +192,15 @@ func Load(configPath string) (*Config, error) {
 		"llm.api_key":                   "CYCLOPS_LLM_API_KEY",
 		"llm.model":                     "CYCLOPS_LLM_MODEL",
 		"llm.base_url":                  "CYCLOPS_LLM_BASE_URL",
+		"llm.profiles":                  "CYCLOPS_LLM_PROFILES",
+		"llm.daily_token_quota":         "CYCLOPS_LLM_DAILY_TOKEN_QUOTA",
 		"scope.canary_hosts":            "CYCLOPS_CANARY_HOSTS",
 		"scope.canary_users":            "CYCLOPS_CANARY_USERS",
 		"scope.max_events_per_campaign": "CYCLOPS_MAX_EVENTS_PER_CAMPAIGN",
 		"secret_backend":                "CYCLOPS_SECRET_BACKEND",
 		"server.port":                   "CYCLOPS_SERVER_PORT",
 		"server.jwt_secret":             "CYCLOPS_SERVER_JWT_SECRET",
+		"server.jwt_secret_previous":    "CYCLOPS_SERVER_JWT_SECRET_PREVIOUS",
 		"server.session_ttl_hours":      "CYCLOPS_SERVER_SESSION_TTL_HOURS",
 		"auth.initial_admin_user":       "CYCLOPS_AUTH_INITIAL_ADMIN_USER",
 		"auth.initial_admin_password":   "CYCLOPS_AUTH_INITIAL_ADMIN_PASSWORD",
@@ -181,30 +208,52 @@ func Load(configPath string) (*Config, error) {
 		_ = v.BindEnv(key, env)
 	}
 
+	var loadErrs []error
+	secret := func(key, env string) string {
+		if p := strings.TrimSpace(os.Getenv(env + "_FILE")); p != "" {
+			b, err := os.ReadFile(p)
+			if err != nil {
+				loadErrs = append(loadErrs, fmt.Errorf("config: %s_FILE: %w", env, err))
+				return ""
+			}
+			val := strings.TrimSpace(string(b))
+			if val == "" {
+				loadErrs = append(loadErrs, fmt.Errorf("config: %s_FILE is empty", env))
+			}
+			return val
+		}
+		return strings.TrimSpace(v.GetString(key))
+	}
+	profiles, profErr := parseLLMProfiles(v, configDir(configPath))
+	if profErr != nil {
+		loadErrs = append(loadErrs, profErr)
+	}
 	cfg := &Config{
 		DB: DBConfig{
-			URL:      v.GetString("db.url"),
+			URL:      secret("db.url", "CYCLOPS_DB_URL"),
 			PoolSize: v.GetInt("db.pool_size"),
 		},
 		OpenAEV: OpenAEVConfig{
 			BaseURL:        v.GetString("openaev.base_url"),
-			APIKey:         v.GetString("openaev.api_key"),
+			APIKey:         secret("openaev.api_key", "CYCLOPS_OPENAEV_API_KEY"),
 			TimeoutSeconds: v.GetInt("openaev.timeout_seconds"),
 			MaxRetries:     v.GetInt("openaev.max_retries"),
 		},
 		SIEM: SIEMConfig{
 			BaseURL:        v.GetString("siem.base_url"),
 			Username:       v.GetString("siem.username"),
-			Password:       v.GetString("siem.password"),
+			Password:       secret("siem.password", "CYCLOPS_FORTISIEM_PASSWORD"),
 			TimeoutSeconds: v.GetInt("siem.timeout_seconds"),
 			RateLimitRPS:   v.GetFloat64("siem.rate_limit_rps"),
 			TLSPinSHA256:   strings.TrimSpace(v.GetString("siem.tls_pin_sha256")),
 			CAFile:         strings.TrimSpace(v.GetString("siem.ca_file")),
 		},
 		LLM: LLMConfig{
-			APIKey:  strings.TrimSpace(v.GetString("llm.api_key")),
-			Model:   strings.TrimSpace(v.GetString("llm.model")),
-			BaseURL: strings.TrimSpace(v.GetString("llm.base_url")),
+			APIKey:          secret("llm.api_key", "CYCLOPS_LLM_API_KEY"),
+			Model:           strings.TrimSpace(v.GetString("llm.model")),
+			BaseURL:         strings.TrimSpace(v.GetString("llm.base_url")),
+			Profiles:        profiles,
+			DailyTokenQuota: v.GetInt("llm.daily_token_quota"),
 		},
 		Scope: ScopeConfig{
 			CanaryHosts:          csvSlice(v, "scope.canary_hosts"),
@@ -213,20 +262,96 @@ func Load(configPath string) (*Config, error) {
 		},
 		Auth: AuthConfig{
 			InitialAdminUser:     v.GetString("auth.initial_admin_user"),
-			InitialAdminPassword: v.GetString("auth.initial_admin_password"),
+			InitialAdminPassword: secret("auth.initial_admin_password", "CYCLOPS_AUTH_INITIAL_ADMIN_PASSWORD"),
 		},
 		Server: ServerConfig{
-			Port:            v.GetInt("server.port"),
-			JWTSecret:       v.GetString("server.jwt_secret"),
-			SessionTTLHours: v.GetInt("server.session_ttl_hours"),
+			Port:              v.GetInt("server.port"),
+			JWTSecret:         secret("server.jwt_secret", "CYCLOPS_SERVER_JWT_SECRET"),
+			JWTSecretPrevious: secret("server.jwt_secret_previous", "CYCLOPS_SERVER_JWT_SECRET_PREVIOUS"),
+			SessionTTLHours:   v.GetInt("server.session_ttl_hours"),
 		},
 		Secrets: SecretBackend(strings.TrimSpace(v.GetString("secret_backend"))),
 	}
+	if len(cfg.LLM.Profiles) == 0 && cfg.LLM.APIKey != "" {
+		cfg.LLM.Profiles = []LLMProfile{{
+			Name: "default", BaseURL: cfg.LLM.BaseURL, APIKey: cfg.LLM.APIKey, Model: cfg.LLM.Model,
+		}}
+	}
 
-	if err := cfg.validate(); err != nil {
+	if err := errors.Join(append(loadErrs, cfg.validate())...); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func configDir(configPath string) string {
+	if strings.TrimSpace(configPath) == "" {
+		return ""
+	}
+	return filepath.Dir(configPath)
+}
+
+func readProfileSecret(path, baseDir string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(path) && baseDir != "" {
+		path = filepath.Join(baseDir, path)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	v := strings.TrimSpace(string(b))
+	if v == "" {
+		return "", errors.New("secret file is empty")
+	}
+	return v, nil
+}
+
+// parseLLMProfiles reads llm.profiles either as a native config-file list or as
+// a JSON array in CYCLOPS_LLM_PROFILES. api_key_file keeps the secret out of
+// the config file/environment; relative paths resolve against the config file.
+func parseLLMProfiles(v *viper.Viper, baseDir string) ([]LLMProfile, error) {
+	raw := v.Get("llm.profiles")
+	if raw == nil {
+		return nil, nil
+	}
+	var out []LLMProfile
+	switch x := raw.(type) {
+	case string:
+		if strings.TrimSpace(x) == "" {
+			return nil, nil
+		}
+		if err := json.Unmarshal([]byte(x), &out); err != nil {
+			return nil, fmt.Errorf("config: llm.profiles must be a JSON array of profiles: %w", err)
+		}
+	default:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return nil, fmt.Errorf("config: llm.profiles: %w", err)
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			return nil, fmt.Errorf("config: llm.profiles: %w", err)
+		}
+	}
+	for i := range out {
+		p := &out[i]
+		p.Name = strings.TrimSpace(p.Name)
+		p.BaseURL = strings.TrimSpace(p.BaseURL)
+		p.Model = strings.TrimSpace(p.Model)
+		if p.APIKeyFile != "" {
+			sec, err := readProfileSecret(p.APIKeyFile, baseDir)
+			if err != nil {
+				return nil, fmt.Errorf("config: llm.profiles[%d].api_key_file: %w", i, err)
+			}
+			p.APIKey = sec
+			p.APIKeyFile = ""
+		}
+		p.APIKey = strings.TrimSpace(p.APIKey)
+	}
+	return out, nil
 }
 
 // MustLoad behaves like Load but panics on error. Intended for program startup
@@ -268,6 +393,35 @@ func (c *Config) validate() error {
 	}
 	if c.DB.PoolSize <= 0 {
 		errs = append(errs, fmt.Errorf("config: db.pool_size %d must be positive", c.DB.PoolSize))
+	}
+
+	if c.Server.JWTSecretPrevious != "" && len(c.Server.JWTSecretPrevious) < 32 {
+		errs = append(errs, errors.New("config: server.jwt_secret_previous must be at least 32 bytes when set"))
+	}
+	if c.LLM.DailyTokenQuota < 0 {
+		errs = append(errs, errors.New("config: llm.daily_token_quota must be >= 0"))
+	}
+	seenProfiles := map[string]bool{}
+	for i, p := range c.LLM.Profiles {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			errs = append(errs, fmt.Errorf("config: llm.profiles[%d].name is required", i))
+		} else if seenProfiles[strings.ToLower(name)] {
+			errs = append(errs, fmt.Errorf("config: duplicate llm profile name %q", name))
+		} else {
+			seenProfiles[strings.ToLower(name)] = true
+		}
+		if strings.TrimSpace(p.APIKey) == "" {
+			errs = append(errs, fmt.Errorf("config: llm.profiles[%d] (%s) api_key is required", i, name))
+		}
+		if p.TimeoutSeconds < 0 {
+			errs = append(errs, fmt.Errorf("config: llm.profiles[%d] timeout_seconds must be >= 0", i))
+		}
+		if math.IsNaN(p.InputCostPerMillionUSD) || math.IsInf(p.InputCostPerMillionUSD, 0) ||
+			math.IsNaN(p.OutputCostPerMillionUSD) || math.IsInf(p.OutputCostPerMillionUSD, 0) ||
+			p.InputCostPerMillionUSD < 0 || p.OutputCostPerMillionUSD < 0 {
+			errs = append(errs, fmt.Errorf("config: llm.profiles[%d] costs must be finite and >= 0", i))
+		}
 	}
 
 	switch c.Secrets {

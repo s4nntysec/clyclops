@@ -258,12 +258,18 @@ func run(ctx context.Context, cfgPath string) error {
 	}
 
 	var missionPlanner agent.Planner = agent.Heuristic{}
-	if cfg.LLM.APIKey != "" {
-		p, err := agent.NewAnthropic(cfg.LLM.APIKey, cfg.LLM.Model, cfg.LLM.BaseURL, 0)
+	if len(cfg.LLM.Profiles) > 0 {
+		profiles := make([]agent.LLMProfile, 0, len(cfg.LLM.Profiles))
+		for _, p := range cfg.LLM.Profiles {
+			profiles = append(profiles, agent.LLMProfile{Name: p.Name, APIKey: p.APIKey, Model: p.Model,
+				BaseURL: p.BaseURL, Timeout: time.Duration(p.TimeoutSeconds) * time.Second,
+				InputCostPerMillionUSD: p.InputCostPerMillionUSD, OutputCostPerMillionUSD: p.OutputCostPerMillionUSD})
+		}
+		pool, err := agent.NewLLMPool(profiles)
 		if err != nil {
 			return fmt.Errorf("llm planner: %w", err)
 		}
-		missionPlanner = p
+		missionPlanner = pool
 	}
 	// Detection-coverage frontier: updated on every verdict, read by missions and the UI.
 	// CYCLOPS_COVERAGE_TTL_HOURS: how long a "detected" measurement stays valid (default 720 = 30 days).
@@ -301,7 +307,11 @@ func run(ctx context.Context, cfgPath string) error {
 	} else if n > 0 {
 		log.Printf("cyclops: loaded %d custom inject(s)", n)
 	}
-	missions := agent.New(st, orch, cat, missionPlanner, audit, agent.Options{Scope: cfg.Scope, HostPlatform: oaev.HostPlatform, Frontier: front})
+	missions := agent.New(st, orch, cat, missionPlanner, audit, agent.Options{
+		Scope: cfg.Scope, HostPlatform: oaev.HostPlatform, Frontier: front,
+		Lessons: st, DailyTokenQuota: cfg.LLM.DailyTokenQuota,
+		Workers: envInt("CYCLOPS_AGENT_WORKERS", 0), MaxMissions: envInt("CYCLOPS_AGENT_MAX_MISSIONS", 0),
+	})
 	if n, err := missions.RecoverOrphans(ctx); err != nil {
 		log.Printf("cyclops: recover missions: %v", err)
 	} else if n > 0 {
@@ -325,7 +335,7 @@ func run(ctx context.Context, cfgPath string) error {
 		Missions: st, MissionRunner: missions, Coverage: front, Retests: st, CatalogStore: st, Contracts: oaev,
 		Orch: orch, Gate: gate, Store: st, Audit: audit,
 		Board: scoreboard.New(cat, st, scoreboard.Options{}), Planner: planner.New(cat, st, audit, planner.Options{}),
-		Catalog: cat, Config: cfg, Stream: srv.Broker(),
+		Catalog: cat, Config: cfg, Stream: srv.Broker(), LLMUsage: st, Lessons: st,
 		Health: map[string]handlers.HealthCheck{
 			"database": st.Ping,
 			"siem":     siemClient.CheckConnectivity,

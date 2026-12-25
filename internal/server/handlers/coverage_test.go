@@ -60,3 +60,40 @@ func TestCoverageHostFilterValidationAndErrorsDontLeak(t *testing.T) {
 		t.Error("internal error leaked")
 	}
 }
+
+func TestCoverageSTIXExportIsPortableAndReadOnly(t *testing.T) {
+	r := newRig(t)
+	for _, who := range []string{"rev", "op", "adm"} {
+		rec := r.do(who, "GET", "/api/v1/coverage/export", "")
+		want(t, rec, 200)
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/stix+json") {
+			t.Errorf("content-type = %q", ct)
+		}
+		if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "cyclops-coverage-stix.json") {
+			t.Errorf("content-disposition = %q", cd)
+		}
+		d := decode(t, rec)
+		if d["type"] != "bundle" || !strings.HasPrefix(d["id"].(string), "bundle--") {
+			t.Errorf("bundle = %v", d)
+		}
+		types := map[string]int{}
+		for _, o := range d["objects"].([]any) {
+			types[o.(map[string]any)["type"].(string)]++
+		}
+		if types["identity"] != 1 || types["attack-pattern"] != 1 || types["note"] != 1 || types["report"] != 1 {
+			t.Errorf("object types = %v", types)
+		}
+	}
+	rec := r.do("rev", "GET", "/api/v1/coverage/export?host=other", "")
+	want(t, rec, 200)
+	if objs := decode(t, rec)["objects"].([]any); len(objs) != 2 { // identity + empty report
+		t.Errorf("filtered objects = %v", objs)
+	}
+	want(t, r.do("rev", "GET", "/api/v1/coverage/export?host="+strings.Repeat("a", 300), ""), 400)
+	rec = r.do("rev", "GET", "/api/v1/coverage/export?host=boom", "")
+	want(t, rec, 500)
+	if strings.Contains(rec.Body.String(), "SECRET") {
+		t.Error("internal error leaked")
+	}
+	want(t, r.do("rev", "POST", "/api/v1/coverage/export", "{}"), 405)
+}

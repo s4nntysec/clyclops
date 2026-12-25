@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev -p 3000",
     "build": "next build",
+    "postbuild": "node -e \"const fs=require('fs');fs.mkdirSync('out',{recursive:true});fs.writeFileSync('out/.gitkeep','')\"",
     "typecheck": "tsc --noEmit",
     "test:reducers": "vitest run src/lib/reducers.test.ts src/lib/matrix.test.ts src/lib/format.test.ts src/lib/coverage.test.ts",
     "test:i18n": "vitest run src/lib/i18n.test.ts"

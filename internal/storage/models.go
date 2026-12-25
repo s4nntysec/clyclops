@@ -258,6 +258,46 @@ type RetestCandidate struct {
 	PromotedAt                        time.Time
 }
 
+// LLMUsage is one planner LLM call. It never stores prompts or keys.
+type LLMUsage struct {
+	ID        uuid.UUID
+	MissionID *uuid.UUID
+	Profile   string
+	Model     string
+	TokensIn  int
+	TokensOut int
+	CostUSD   float64
+	OK        bool
+	CreatedAt time.Time
+}
+
+// LLMUsageSummary aggregates planner spend since a point in time.
+type LLMUsageSummary struct {
+	Calls     int
+	TokensIn  int
+	TokensOut int
+	CostUSD   float64
+}
+
+// Lesson is an auditable, deterministic fact learned from a finished mission.
+// Text and evidence are computed by CyclOps from verdicts and gap types, never
+// copied from raw SIEM/OpenAEV output.
+type Lesson struct {
+	ID           uuid.UUID
+	Host         string
+	TechniqueID  string
+	InjectID     string
+	Kind         string
+	Text         string
+	Confidence   int
+	Observations int
+	SourceType   string
+	SourceID     *uuid.UUID
+	Evidence     map[string]any
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
 // RetestMetrics summarizes the retest loop.
 type RetestMetrics struct {
 	Pending, Running, Fixed, StillGap, Inconclusive int

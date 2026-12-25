@@ -22,25 +22,33 @@ var blastRank = map[string]int{"low": 1, "medium": 2, "high": 3}
 
 type usage struct {
 	Steps, Calls, Rejected, Failures int
-	TokensIn, TokensOut, MaxCall     int    // LLM tokens; MaxCall is the largest single call so far
-	Summary                          string // deterministic end-of-mission report
+	TokensIn, TokensOut, MaxCall     int     // LLM tokens; MaxCall is the largest single call so far
+	CostUSD, MaxCallCost             float64 // estimated LLM cost; MaxCallCost is the largest single call so far
+	Summary                          string  // deterministic end-of-mission report
 }
 
 func (u usage) m() map[string]any {
 	out := map[string]any{"steps": u.Steps, "planner_calls": u.Calls, "rejected_decisions": u.Rejected, "consecutive_failures": u.Failures,
 		"tokens_in": u.TokensIn, "tokens_out": u.TokensOut, "tokens_total": u.TokensIn + u.TokensOut}
+	if u.CostUSD > 0 {
+		out["cost_usd"] = u.CostUSD
+	}
 	if u.Summary != "" {
 		out["summary"] = u.Summary
 	}
 	return out
 }
 
-// addTokens accounts one planner call.
+// addTokens accounts one planner call (all profiles it tried).
 func (u *usage) addTokens(t Tokens) {
 	u.TokensIn += t.In
 	u.TokensOut += t.Out
+	u.CostUSD += t.CostUSD
 	if n := t.In + t.Out; n > u.MaxCall {
 		u.MaxCall = n
+	}
+	if t.CostUSD > u.MaxCallCost {
+		u.MaxCallCost = t.CostUSD
 	}
 }
 
@@ -53,6 +61,14 @@ func (u usage) tokensExhausted(max int) bool {
 	}
 	spent := u.TokensIn + u.TokensOut
 	return spent >= max || (u.MaxCall > 0 && spent+u.MaxCall > max)
+}
+
+// costExhausted is tokensExhausted for the optional USD budget.
+func (u usage) costExhausted(max float64) bool {
+	if max <= 0 {
+		return false
+	}
+	return u.CostUSD >= max || (u.MaxCallCost > 0 && u.CostUSD+u.MaxCallCost > max)
 }
 
 // summarize writes the end-of-mission report from facts only (no LLM call, so
@@ -91,7 +107,21 @@ func summarize(history []StepRecord, u usage, reason string) string {
 	if t := u.TokensIn + u.TokensOut; t > 0 {
 		s += fmt.Sprintf("; %d LLM tokens", t)
 	}
+	if u.CostUSD > 0 {
+		s += fmt.Sprintf(" ($%.4f)", u.CostUSD)
+	}
 	return s + ". Ended: " + truncate(reason, 160)
+}
+
+// compactHistory keeps the most recent window verbatim and folds older steps
+// into a deterministic summary string, bounding planner prompt size.
+func compactHistory(history []StepRecord, window int) ([]StepRecord, string) {
+	if window <= 0 || len(history) <= window {
+		return history, ""
+	}
+	older := history[:len(history)-window]
+	recent := append([]StepRecord(nil), history[len(history)-window:]...)
+	return recent, summarize(older, usage{}, "earlier steps compacted")
 }
 
 // eligible computes the only injects the planner may pick: approved, within the
@@ -143,6 +173,15 @@ func (m *Manager) applyFrontier(ctx context.Context, mis *storage.Mission, platf
 	return out, len(cells), nil
 }
 
+// plannerUsesLLM reports whether p talks to an LLM (so the daily token quota
+// applies). Deterministic planners are never limited by it.
+func plannerUsesLLM(p Planner) bool {
+	if lp, ok := p.(interface{ UsesLLM() bool }); ok {
+		return lp.UsesLLM()
+	}
+	return false
+}
+
 func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 	var (
 		u       usage
@@ -150,18 +189,20 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 		runs    = map[string]int{}
 		last    = map[string]string{}
 		start   = m.opt.Now()
-		actor   = orchestrator.Actor{Username: "agent:" + mis.ID.String()[:8], Role: "operator"}
 	)
 	finish := func(status, reason string) {
 		u.Summary = summarize(history, u, reason)
 		// Use a fresh context: the mission context may already be cancelled.
-		fctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		fctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		m.closeIntents(fctx, mis.ID, "mission "+status)
 		err := m.st.FinishMission(fctx, mis.ID, status, reason, u.m())
 		if err != nil && !errors.Is(err, storage.ErrNotPending) {
 			slog.Warn("agent: finish mission", "mission", mis.ID, "err", err)
 			return
+		}
+		if n := m.recordLessons(fctx, mis, history); n > 0 {
+			m.audit(fctx, mis.ID, "lessons_recorded", mis.InitiatedBy, map[string]any{"count": n})
 		}
 		m.audit(fctx, mis.ID, "mission_"+status, mis.InitiatedBy, map[string]any{"reason": reason, "usage": u.m()})
 	}
@@ -192,9 +233,23 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 		case u.tokensExhausted(b.MaxTokens):
 			finish(StatusExhausted, "token budget used")
 			return
+		case u.costExhausted(b.MaxCostUSD):
+			finish(StatusExhausted, "cost budget used")
+			return
 		case u.Failures >= b.MaxFailures:
 			finish(StatusError, "too many consecutive failures")
 			return
+		}
+		if m.opt.DailyTokenQuota > 0 && plannerUsesLLM(m.planner) {
+			exceeded, err := m.dailyQuotaExhausted(ctx, u.MaxCall)
+			if err != nil {
+				finish(StatusError, "daily LLM quota check failed: "+truncate(err.Error(), 160))
+				return
+			}
+			if exceeded {
+				finish(StatusExhausted, "daily LLM token quota used")
+				return
+			}
 		}
 		cands := m.eligible(b, platform, runs, last)
 		openCells, frontierOn := 0, false
@@ -215,12 +270,21 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 			finish(StatusCompleted, why)
 			return
 		}
+		stateHist, earlier := compactHistory(history, HistoryWindow)
 		st := State{Goal: mis.Goal, TargetHost: mis.TargetHost, Mode: mis.Mode, StepsLeft: b.MaxSteps - u.Steps,
 			CallsLeft: b.MaxPlannerCalls - u.Calls, SecondsLeft: int(deadline.Sub(m.opt.Now()).Seconds()),
-			OpenCells: openCells, Candidates: cands, History: history}
+			OpenCells: openCells, Candidates: cands, History: stateHist, EarlierSteps: earlier}
+		if m.opt.Lessons != nil {
+			if ls, err := m.opt.Lessons.ListLessons(ctx, mis.TargetHost, 10); err != nil {
+				slog.Warn("agent: lessons unavailable for planning", "mission", mis.ID, "err", err)
+			} else {
+				st.Lessons = lessonViews(ls, 10)
+			}
+		}
 		d, err := m.planner.Next(ctx, st)
 		u.Calls++
 		u.addTokens(d.Tokens) // spent even when the answer is unusable
+		m.recordPlannerUsage(ctx, mis.ID, d, err)
 		if ctx.Err() != nil {
 			continue // handled at the top
 		}
@@ -259,10 +323,11 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 		// Admission: the decision becomes a ledger row before anything runs. A
 		// duplicate (another active intent for this host+inject) or a ledger
 		// failure means "do not run": the audit trail is not optional.
-		bg := context.WithoutCancel(ctx)
+		ch := m.registerPending(mis.ID)
 		in := &storage.Intent{MissionID: mis.ID, Seq: seq, InjectID: pick.ID, TechniqueID: pick.TechniqueID,
 			TargetHost: mis.TargetHost, Rationale: truncate(d.Rationale, 500)}
 		if err := m.st.InsertIntent(ctx, in); err != nil {
+			m.removePending(mis.ID, ch)
 			u.Rejected++
 			u.Failures++
 			act := "mission_intent_failed"
@@ -274,30 +339,30 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 			m.persist(ctx, mis, u)
 			continue
 		}
-		claimed, err := m.st.ClaimIntent(ctx, mis.ID, "agent:"+mis.ID.String()[:8])
-		if err != nil {
-			_ = m.st.FinishIntent(bg, in.ID, "cancelled", "claim failed")
-			u.Failures++
-			slog.Warn("agent: claim intent", "mission", mis.ID, "err", err)
-			m.persist(ctx, mis, u)
-			continue
-		}
+		m.signalWork()
 
-		rec := m.runStep(ctx, mis, actor, seq, *pick, d.Rationale, claimed.ID)
+		var rec StepRecord
+		select {
+		case rec = <-ch:
+			m.removePending(mis.ID, ch)
+		case <-ctx.Done():
+			// Give the worker a short moment to abort the in-flight campaign
+			// before the mission is marked finished.
+			select {
+			case rec = <-ch:
+			case <-time.After(5 * time.Second):
+			}
+			m.removePending(mis.ID, ch)
+			_ = m.st.FinishIntent(context.WithoutCancel(ctx), in.ID, "cancelled", "mission aborted")
+			finish(StatusAborted, "aborted")
+			return
+		}
 		if rec.Outcome == outcomeThrottled {
-			// The SOC noise limit or window refused the run: nothing started, so the
-			// intent is cancelled and the mission ends instead of hammering the governor.
-			_ = m.st.FinishIntent(bg, claimed.ID, "cancelled", outcomeThrottled)
+			// The SOC noise limit or window refused the run: nothing started, so
+			// the intent is cancelled and the mission ends instead of hammering the governor.
 			m.recordStop(ctx, mis, seq, rec.Why)
 			finish(StatusExhausted, "SOC execution limit: "+truncate(rec.Why, 160))
 			return
-		}
-		status := "done"
-		if rec.Outcome == "error" || rec.Outcome == "skipped" {
-			status = "failed"
-		}
-		if err := m.st.FinishIntent(bg, claimed.ID, status, rec.Outcome); err != nil && !errors.Is(err, storage.ErrNotPending) {
-			slog.Warn("agent: finish intent", "mission", mis.ID, "err", err)
 		}
 		u.Steps++
 		seq++
@@ -310,6 +375,22 @@ func (m *Manager) loop(ctx context.Context, mis *storage.Mission, b Budget) {
 			u.Failures = 0
 		}
 		m.persist(ctx, mis, u)
+		m.debounce(ctx)
+	}
+}
+
+// debounce waits the planner quiet period (coalescing bursts of events) or
+// until the mission is cancelled.
+func (m *Manager) debounce(ctx context.Context) {
+	d := m.opt.PlannerDebounce
+	if d <= 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
 	}
 }
 
@@ -326,7 +407,7 @@ func (m *Manager) recordStop(ctx context.Context, mis *storage.Mission, seq int,
 	}
 }
 
-// runStep submits one campaign and waits for its end.
+// runStep submits one campaign and waits for its end. Called by a worker.
 func (m *Manager) runStep(ctx context.Context, mis *storage.Mission, actor orchestrator.Actor, seq int, c Candidate, why string, intentID uuid.UUID) StepRecord {
 	rec := StepRecord{Seq: seq, InjectID: c.ID, Technique: c.TechniqueID, Outcome: "error"}
 	inj := c.ID

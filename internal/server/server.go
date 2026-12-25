@@ -16,6 +16,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/soow-sigma/cyclops/internal/config"
 	"github.com/soow-sigma/cyclops/internal/storage"
 )
@@ -26,6 +27,7 @@ const maxBody = 1 << 20 // 1 MiB for every JSON request body
 type UserStore interface {
 	GetUserByUsername(ctx context.Context, username string) (*storage.User, error)
 	InsertUser(ctx context.Context, u *storage.User) error
+	UpdateUserPasswordHash(ctx context.Context, id uuid.UUID, passwordHash string) error
 	CountUsers(ctx context.Context) (int, error)
 }
 
@@ -63,6 +65,7 @@ type Server struct {
 	cfg          *config.Config
 	users        UserStore
 	secret       []byte
+	secretPrev   []byte // retired secret accepted only for validation during rotation
 	sessionTTL   time.Duration
 	cookieSecure bool
 	now          func() time.Time
@@ -85,6 +88,9 @@ func New(o Options) (*Server, error) {
 	if len(o.Config.Server.JWTSecret) < minSecretLen {
 		return nil, fmt.Errorf("%s: jwt secret must be at least %d bytes", op, minSecretLen)
 	}
+	if p := o.Config.Server.JWTSecretPrevious; p != "" && len(p) < minSecretLen {
+		return nil, fmt.Errorf("%s: previous jwt secret must be at least %d bytes", op, minSecretLen)
+	}
 	ttl := time.Duration(o.Config.Server.SessionTTLHours) * time.Hour
 	if ttl <= 0 {
 		ttl = 8 * time.Hour
@@ -105,7 +111,7 @@ func New(o Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	return &Server{cfg: o.Config, users: o.Users, secret: []byte(o.Config.Server.JWTSecret), sessionTTL: ttl,
+	return &Server{cfg: o.Config, users: o.Users, secret: []byte(o.Config.Server.JWTSecret), secretPrev: []byte(o.Config.Server.JWTSecretPrevious), sessionTTL: ttl,
 		cookieSecure: o.CookieSecure, now: now, broker: b, ui: newWebUI(o.UI), auditFn: o.Audit,
 		throttle: newThrottle(), revoked: &revocations{m: map[string]time.Time{}}, dummyHash: dummy, cost: cost}, nil
 }
@@ -234,6 +240,7 @@ func (s *Server) Handler() http.Handler {
 		r.Group(func(r chi.Router) {
 			r.Use(s.AuthMiddleware)
 			r.Post("/auth/logout", s.handleLogout)
+			r.Post("/auth/password", s.handlePasswordChange)
 			r.Get("/auth/me", s.handleMe)
 			for _, m := range s.mounts {
 				if len(m.roles) > 0 {

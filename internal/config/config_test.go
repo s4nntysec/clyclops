@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -168,4 +169,156 @@ func TestLLMConfig(t *testing.T) {
 	if err != nil || cfg.LLM.APIKey != "sk-x" || cfg.LLM.Model != "m1" || cfg.LLM.BaseURL != "https://llm.example" {
 		t.Errorf("llm = %+v %v", cfg.LLM, err)
 	}
+}
+
+func TestLLMProfilesFromJSONEnvAndQuota(t *testing.T) {
+	setValidEnv(t)
+	keyFile := t.TempDir() + "/key.txt"
+	if err := os.WriteFile(keyFile, []byte("  sk-from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profiles := `[
+	  {"name":"primary","api_key":"sk-a","model":"m1","base_url":"https://a.example","timeout_seconds":30,"input_cost_per_million_usd":3,"output_cost_per_million_usd":15},
+	  {"name":"backup","api_key_file":"` + keyFile + `","model":"m2","base_url":"https://b.example","input_cost_per_million_usd":0.5}
+	]`
+	t.Setenv("CYCLOPS_LLM_PROFILES", profiles)
+	t.Setenv("CYCLOPS_LLM_DAILY_TOKEN_QUOTA", "250000")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LLM.DailyTokenQuota != 250000 || len(cfg.LLM.Profiles) != 2 {
+		t.Fatalf("llm = %+v", cfg.LLM)
+	}
+	p := cfg.LLM.Profiles[0]
+	if p.Name != "primary" || p.APIKey != "sk-a" || p.BaseURL != "https://a.example" || p.TimeoutSeconds != 30 ||
+		p.InputCostPerMillionUSD != 3 || p.OutputCostPerMillionUSD != 15 {
+		t.Errorf("primary = %+v", p)
+	}
+	b := cfg.LLM.Profiles[1]
+	if b.Name != "backup" || b.APIKey != "sk-from-file" || b.APIKeyFile != "" || b.InputCostPerMillionUSD != 0.5 {
+		t.Errorf("backup = %+v", b)
+	}
+}
+
+func TestLLMProfilesFromConfigFileResolveRelativeKeyFile(t *testing.T) {
+	setValidEnv(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/backup.key", []byte("sk-rel"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := dir + "/cyclops.yaml"
+	yaml := `llm:
+  daily_token_quota: 1234
+  profiles:
+    - name: primary
+      api_key: sk-yaml
+      model: m1
+      base_url: https://a.example
+      input_cost_per_million_usd: 2.5
+    - name: local
+      api_key_file: backup.key
+      model: m2
+      base_url: http://127.0.0.1:11434
+`
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LLM.DailyTokenQuota != 1234 || len(cfg.LLM.Profiles) != 2 || cfg.LLM.Profiles[1].APIKey != "sk-rel" ||
+		cfg.LLM.Profiles[0].InputCostPerMillionUSD != 2.5 {
+		t.Errorf("profiles = %+v", cfg.LLM)
+	}
+}
+
+func TestFileSecretsTakePrecedenceAndFailLoudly(t *testing.T) {
+	setValidEnv(t)
+	dir := t.TempDir()
+	write := func(name, v string) string {
+		p := dir + "/" + name
+		if err := os.WriteFile(p, []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	t.Setenv("CYCLOPS_DB_URL_FILE", write("db", "postgres://file:pw@localhost/cyclops\n"))
+	t.Setenv("CYCLOPS_OPENAEV_API_KEY_FILE", write("oaev", "oaev-from-file"))
+	t.Setenv("CYCLOPS_FORTISIEM_PASSWORD_FILE", write("siem", "siem-from-file"))
+	t.Setenv("CYCLOPS_SERVER_JWT_SECRET_FILE", write("jwt", strings.Repeat("j", 40)))
+	t.Setenv("CYCLOPS_SERVER_JWT_SECRET_PREVIOUS_FILE", write("jwtprev", strings.Repeat("p", 40)))
+	t.Setenv("CYCLOPS_AUTH_INITIAL_ADMIN_PASSWORD_FILE", write("admin", "admin-pass-from-file"))
+	t.Setenv("CYCLOPS_LLM_API_KEY_FILE", write("llm", "llm-from-file"))
+	t.Setenv("CYCLOPS_OPENAEV_API_KEY", "raw-env-loses")
+	t.Setenv("CYCLOPS_LLM_MODEL", "m1")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.DB.URL != "postgres://file:pw@localhost/cyclops" || cfg.OpenAEV.APIKey != "oaev-from-file" ||
+		cfg.SIEM.Password != "siem-from-file" || cfg.Server.JWTSecret != strings.Repeat("j", 40) ||
+		cfg.Server.JWTSecretPrevious != strings.Repeat("p", 40) || cfg.Auth.InitialAdminPassword != "admin-pass-from-file" ||
+		cfg.LLM.APIKey != "llm-from-file" || len(cfg.LLM.Profiles) != 1 || cfg.LLM.Profiles[0].APIKey != "llm-from-file" {
+		t.Errorf("secrets not loaded from _FILE: %+v", cfg)
+	}
+	t.Setenv("CYCLOPS_OPENAEV_API_KEY_FILE", dir+"/missing")
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "CYCLOPS_OPENAEV_API_KEY_FILE") {
+		t.Errorf("missing secret file error = %v", err)
+	}
+	empty := write("empty", " \n")
+	t.Setenv("CYCLOPS_OPENAEV_API_KEY_FILE", empty)
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "is empty") {
+		t.Errorf("empty secret file error = %v", err)
+	}
+}
+
+func TestLLMAndRotationValidation(t *testing.T) {
+	base := func() {
+		setValidEnv(t)
+		t.Setenv("CYCLOPS_LLM_DAILY_TOKEN_QUOTA", "0")
+	}
+	t.Run("negative quota", func(t *testing.T) {
+		base()
+		t.Setenv("CYCLOPS_LLM_DAILY_TOKEN_QUOTA", "-1")
+		if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "daily_token_quota") {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("duplicate profile names", func(t *testing.T) {
+		base()
+		t.Setenv("CYCLOPS_LLM_PROFILES", `[{"name":"a","api_key":"k"},{"name":"A","api_key":"k"}]`)
+		if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("profile missing key", func(t *testing.T) {
+		base()
+		t.Setenv("CYCLOPS_LLM_PROFILES", `[{"name":"a"}]`)
+		if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "api_key") {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("negative cost", func(t *testing.T) {
+		base()
+		t.Setenv("CYCLOPS_LLM_PROFILES", `[{"name":"a","api_key":"k","output_cost_per_million_usd":-1}]`)
+		if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "costs") {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("bad profiles json", func(t *testing.T) {
+		base()
+		t.Setenv("CYCLOPS_LLM_PROFILES", `not-json`)
+		if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "llm.profiles") {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("short previous jwt secret", func(t *testing.T) {
+		base()
+		t.Setenv("CYCLOPS_SERVER_JWT_SECRET_PREVIOUS", "too-short")
+		if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "jwt_secret_previous") {
+			t.Errorf("err = %v", err)
+		}
+	})
 }

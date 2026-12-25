@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -32,12 +33,28 @@ type Store interface {
 	GetCampaign(ctx context.Context, id uuid.UUID) (*storage.Campaign, error)
 	GetVerdictByCampaign(ctx context.Context, campaignID uuid.UUID) (*storage.Verdict, error)
 	ListGapsByCampaign(ctx context.Context, campaignID uuid.UUID) ([]storage.Gap, error)
-	// Intent ledger: every "run" decision is admitted, claimed and closed here.
+	// Intent ledger: every "run" decision is admitted here; workers claim it
+	// globally (highest priority, oldest first) and close it with the outcome.
 	InsertIntent(ctx context.Context, i *storage.Intent) error
 	ClaimIntent(ctx context.Context, missionID uuid.UUID, worker string) (*storage.Intent, error)
+	ClaimNextIntent(ctx context.Context, missionIDs []uuid.UUID, worker string) (*storage.Intent, error)
 	AttachIntentCampaign(ctx context.Context, id, campaignID uuid.UUID) error
 	FinishIntent(ctx context.Context, id uuid.UUID, status, outcome string) error
 	CancelMissionIntents(ctx context.Context, missionID uuid.UUID, reason string) (int, error)
+}
+
+// llmUsageStore is the optional persistence port for planner token/cost
+// accounting and the daily quota (satisfied by *storage.Store).
+type llmUsageStore interface {
+	RecordLLMUsage(ctx context.Context, u *storage.LLMUsage) error
+	SumLLMUsageSince(ctx context.Context, since time.Time) (storage.LLMUsageSummary, error)
+}
+
+// LessonStore is the optional persistence port for between-mission lessons
+// (satisfied by *storage.Store).
+type LessonStore interface {
+	UpsertLesson(ctx context.Context, l *storage.Lesson) error
+	ListLessons(ctx context.Context, host string, limit int) ([]storage.Lesson, error)
 }
 
 // Runner starts and aborts campaigns (satisfied by *orchestrator.Orchestrator).
@@ -74,6 +91,17 @@ type Options struct {
 	CampaignTimeout time.Duration
 	// MaxMissions bounds missions running at once (default 2).
 	MaxMissions int
+	// Workers is the global intent-execution pool size (default MaxMissions).
+	Workers int
+	// PlannerDebounce is the quiet period after a campaign result before the
+	// planner is called again (default 200ms). Coalesces bursts of events.
+	PlannerDebounce time.Duration
+	// DailyTokenQuota caps total LLM tokens (in+out) across all missions per
+	// UTC day; 0 disables it. Requires Store to persist llm_usage.
+	DailyTokenQuota int
+	// Lessons (optional) supplies between-mission lessons to the planner and
+	// records deterministic facts derived from finished missions.
+	Lessons LessonStore
 	// HostPlatform (optional) tells the OS of the target ("windows", "linux"...).
 	// When it answers, only injects for that OS (or "any") are offered.
 	HostPlatform func(ctx context.Context, host string) (string, error)
@@ -109,9 +137,18 @@ type Manager struct {
 	stop context.CancelFunc
 	wg   sync.WaitGroup
 
+	workerWG sync.WaitGroup
+
 	mu      sync.Mutex
 	cancels map[uuid.UUID]context.CancelFunc
+	ctxs    map[uuid.UUID]context.Context
 	byHost  map[string]uuid.UUID
+
+	// Global intent queue wake-up and one pending result channel per mission
+	// (a mission has at most one active intent at a time).
+	workCh chan struct{}
+	resMu  sync.Mutex
+	pend   map[uuid.UUID]chan StepRecord
 
 	// waiters has its own lock: Publish runs on the orchestrator's hot path and
 	// must never block behind m.mu, which Start holds across a database insert.
@@ -130,6 +167,12 @@ func New(st Store, run Runner, cat Catalog, p Planner, au Auditor, opt Options) 
 	if opt.MaxMissions <= 0 {
 		opt.MaxMissions = 2
 	}
+	if opt.Workers <= 0 {
+		opt.Workers = opt.MaxMissions
+	}
+	if opt.PlannerDebounce <= 0 {
+		opt.PlannerDebounce = 200 * time.Millisecond
+	}
 	if opt.FrontierTop <= 0 {
 		opt.FrontierTop = DefaultFrontierTop
 	}
@@ -137,8 +180,20 @@ func New(st Store, run Runner, cat Catalog, p Planner, au Auditor, opt Options) 
 		opt.Now = func() time.Time { return time.Now().UTC() }
 	}
 	base, stop := context.WithCancel(context.Background())
-	return &Manager{st: st, run: run, cat: cat, planner: p, au: au, opt: opt, base: base, stop: stop,
-		cancels: map[uuid.UUID]context.CancelFunc{}, byHost: map[string]uuid.UUID{}, waiters: map[string][]chan struct{}{}}
+	m := &Manager{st: st, run: run, cat: cat, planner: p, au: au, opt: opt, base: base, stop: stop,
+		cancels: map[uuid.UUID]context.CancelFunc{}, ctxs: map[uuid.UUID]context.Context{}, byHost: map[string]uuid.UUID{},
+		waiters: map[string][]chan struct{}{}, workCh: make(chan struct{}, 1), pend: map[uuid.UUID]chan StepRecord{}}
+	// The worker pool lives for the Manager's lifetime: each worker claims one
+	// queued intent globally, executes it, records the outcome and sends it to
+	// the mission's planner. SKIP LOCKED guarantees no intent is run twice.
+	for i := 0; i < opt.Workers; i++ {
+		m.workerWG.Add(1)
+		go func(n int) {
+			defer m.workerWG.Done()
+			m.worker(n)
+		}(i + 1)
+	}
+	return m
 }
 
 // Publish makes the Manager an orchestrator.Publisher: any progress event of a
@@ -190,11 +245,11 @@ func (m *Manager) subscribe(campaignID uuid.UUID) (<-chan struct{}, func()) {
 // Wait blocks until every mission goroutine has ended (tests, shutdown).
 func (m *Manager) Wait() { m.wg.Wait() }
 
-// Shutdown aborts running missions and waits for them or ctx.
+// Shutdown aborts running missions and waits for them and the workers, or ctx.
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.stop()
 	done := make(chan struct{})
-	go func() { m.wg.Wait(); close(done) }()
+	go func() { m.wg.Wait(); m.workerWG.Wait(); close(done) }()
 	select {
 	case <-done:
 		return nil
@@ -232,6 +287,8 @@ func NormalizeBudget(b Budget) (Budget, error) {
 		return b, fmt.Errorf("%w: max_consecutive_failures must be 1..%d", ErrInvalid, HardMaxFailures)
 	case b.MaxTokens < 1000 || b.MaxTokens > HardMaxTokens:
 		return b, fmt.Errorf("%w: max_tokens must be 1000..%d", ErrInvalid, HardMaxTokens)
+	case math.IsNaN(b.MaxCostUSD) || math.IsInf(b.MaxCostUSD, 0) || b.MaxCostUSD < 0 || b.MaxCostUSD > HardMaxCostUSD:
+		return b, fmt.Errorf("%w: max_cost_usd must be 0..%d", ErrInvalid, HardMaxCostUSD)
 	case b.MaxBlast != "low" && b.MaxBlast != "medium":
 		return b, fmt.Errorf("%w: max_blast_radius must be low or medium (high is never autonomous)", ErrInvalid)
 	}
@@ -288,6 +345,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*storage.Mission
 	}
 	mctx, cancel := context.WithCancel(m.base)
 	m.cancels[mis.ID] = cancel
+	m.ctxs[mis.ID] = mctx
 	m.byHost[host] = mis.ID
 	m.mu.Unlock()
 
@@ -301,6 +359,7 @@ func (m *Manager) Start(ctx context.Context, req StartRequest) (*storage.Mission
 		cancel()
 		m.mu.Lock()
 		delete(m.cancels, mis.ID)
+		delete(m.ctxs, mis.ID)
 		delete(m.byHost, host)
 		m.mu.Unlock()
 	}()
@@ -372,9 +431,13 @@ func (m *Manager) closeIntents(ctx context.Context, id uuid.UUID, reason string)
 }
 
 func budgetMap(b Budget) map[string]any {
-	return map[string]any{"max_steps": b.MaxSteps, "max_duration_seconds": b.MaxDurationSecs,
+	out := map[string]any{"max_steps": b.MaxSteps, "max_duration_seconds": b.MaxDurationSecs,
 		"max_planner_calls": b.MaxPlannerCalls, "max_repeats_per_inject": b.MaxRepeats,
 		"max_consecutive_failures": b.MaxFailures, "max_blast_radius": b.MaxBlast, "max_tokens": b.MaxTokens}
+	if b.MaxCostUSD > 0 {
+		out["max_cost_usd"] = b.MaxCostUSD
+	}
+	return out
 }
 
 func (m *Manager) audit(ctx context.Context, id uuid.UUID, action, actor string, payload map[string]any) {
